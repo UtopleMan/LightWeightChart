@@ -1,0 +1,308 @@
+@page "/"
+@implements IAsyncDisposable
+
+<PageTitle>LightWeightChart — Showcase</PageTitle>
+
+<header class="hero">
+    <h1>LightWeightChart</h1>
+    <p>A TradingView Lightweight Charts v5 Blazor component - showcasing series, panes, price lines, chart events, and both custom-marker features: series markers and the <code>LineOverBar</code> canvas primitive.</p>
+</header>
+
+<section class="chart-wrap">
+    <TradingViewChart @ref="_chart"
+                      Options="_dark ? TradingViewChartOptions.DarkTheme : TradingViewChartOptions.LightTheme"
+                      OnReady="InitChartAsync"
+                      OnCrosshairMove="OnCrosshair"
+                      Style="width:100%;height:520px;" />
+</section>
+
+<section class="readout">
+    <span><strong>Crosshair:</strong> @_crosshairText</span>
+    <span><strong>Last action:</strong> @_lastAction</span>
+</section>
+
+<section class="panel">
+    <div class="group">
+        <h3>Series markers <small>(createSeriesMarkers)</small></h3>
+        <button @onclick="AddSignalMarkersAsync">Buy / sell signals</button>
+        <button @onclick="AddShapeGalleryAsync">Shape gallery</button>
+        <button @onclick="ClearMarkersAsync">Clear markers</button>
+    </div>
+
+    <div class="group">
+        <h3>LineOverBar <small>(custom ISeriesPrimitive)</small></h3>
+        <button @onclick="ToggleLineOverBarAsync">@(_lineOverBarOn ? "Hide" : "Show") per-bar ticks</button>
+        <label>Color
+            <input type="color" value="@_lobColor" @onchange="OnLobColorAsync" />
+        </label>
+        <label>Width
+            <input type="range" min="1" max="6" step="1" value="@_lobWidth" @onchange="OnLobWidthAsync" />
+        </label>
+    </div>
+
+    <div class="group">
+        <h3>Overlays &amp; panes</h3>
+        <button @onclick="ToggleMaAsync">@(_maHandle is null ? "Add" : "Remove") moving average</button>
+        <button @onclick="ToggleVolumeAsync">@(_volHandle is null ? "Add" : "Remove") volume pane</button>
+        <button @onclick="TogglePriceLineAsync">@(_priceLineOn ? "Remove" : "Add") price line</button>
+    </div>
+
+    <div class="group">
+        <h3>Chart</h3>
+        <button @onclick="ToggleThemeAsync">Theme: @(_dark ? "Dark" : "Light")</button>
+        <button @onclick="FitAsync">Fit content</button>
+        <button @onclick="ScreenshotAsync">Screenshot</button>
+    </div>
+</section>
+
+@if (_screenshot is not null)
+{
+    <section class="shot">
+        <h3>Screenshot</h3>
+        <img src="@_screenshot" alt="chart screenshot" />
+    </section>
+}
+
+@code {
+    private TradingViewChart? _chart;
+    private SeriesHandle? _candles;
+    private SeriesHandle? _maHandle;
+    private SeriesHandle? _volHandle;
+
+    private readonly List<OhlcBar> _bars = GenerateBars(180, new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero), 1337);
+    private List<Marker> _markers = new();
+
+    private bool _dark = true;
+    private bool _lineOverBarOn;
+    private bool _priceLineOn;
+    private string _lobColor = "#22d3ee";
+    private int _lobWidth = 2;
+    private const string PriceLineId = "target";
+    private const string LineOverBarKey = "session-high";
+
+    private string _crosshairText = "—";
+    private string _lastAction = "Loading chart…";
+    private string? _screenshot;
+
+    private async Task InitChartAsync()
+    {
+        if (_chart is null) return;
+        _candles = await _chart.AddCandlestickSeriesAsync(_bars, new
+        {
+            upColor = "#26a69a",
+            downColor = "#ef5350",
+            borderVisible = false,
+            wickUpColor = "#26a69a",
+            wickDownColor = "#ef5350",
+        });
+        await _chart.FitContentAsync();
+        _lastAction = $"Chart ready — {_bars.Count} daily bars";
+        StateHasChanged();
+    }
+
+    private async Task AddSignalMarkersAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        var markers = new List<Marker>();
+        for (var i = 12; i < _bars.Count; i += 24)
+        {
+            var buy = (i / 24) % 2 == 0;
+            markers.Add(buy
+                ? new Marker(_bars[i].Time, MarkerPositions.BelowBar, "#26a69a", MarkerShapes.ArrowUp, "BUY")
+                : new Marker(_bars[i].Time, MarkerPositions.AboveBar, "#ef5350", MarkerShapes.ArrowDown, "SELL"));
+        }
+        _markers = markers;
+        await _chart.SetMarkersAsync(_candles, _markers);
+        _lastAction = $"Set {_markers.Count} buy/sell markers";
+    }
+
+    private async Task AddShapeGalleryAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        const int start = 20;
+        var gallery = new (string shape, string position, string color, string text)[]
+        {
+            (MarkerShapes.Circle, MarkerPositions.AboveBar, "#f59e0b", "circle"),
+            (MarkerShapes.Square, MarkerPositions.BelowBar, "#a78bfa", "square"),
+            (MarkerShapes.Triangle, MarkerPositions.AboveBar, "#38bdf8", "triangle"),
+            (MarkerShapes.ArrowUp, MarkerPositions.BelowBar, "#22c55e", "arrowUp"),
+            (MarkerShapes.ArrowDown, MarkerPositions.AboveBar, "#ef4444", "arrowDown"),
+            (MarkerShapes.Circle, MarkerPositions.InBar, "#e879f9", "inBar"),
+        };
+        var markers = new List<Marker>();
+        for (var k = 0; k < gallery.Length; k++)
+        {
+            var idx = Math.Min(_bars.Count - 1, start + k * 18);
+            var g = gallery[k];
+            markers.Add(new Marker(_bars[idx].Time, g.position, g.color, g.shape, g.text));
+        }
+        _markers = markers;
+        await _chart.SetMarkersAsync(_candles, _markers);
+        _lastAction = $"Set {_markers.Count} shape-gallery markers";
+    }
+
+    private async Task ClearMarkersAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        _markers = new List<Marker>();
+        await _chart.SetMarkersAsync(_candles, _markers);
+        _lastAction = "Cleared markers";
+    }
+
+    private async Task ToggleLineOverBarAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        _lineOverBarOn = !_lineOverBarOn;
+        await PushLineOverBarAsync();
+        _lastAction = _lineOverBarOn ? "Showing per-bar ticks (LineOverBar primitive)" : "Hid per-bar ticks";
+    }
+
+    private Task OnLobColorAsync(ChangeEventArgs e)
+    {
+        _lobColor = e.Value?.ToString() ?? _lobColor;
+        return _lineOverBarOn ? PushLineOverBarAsync() : Task.CompletedTask;
+    }
+
+    private Task OnLobWidthAsync(ChangeEventArgs e)
+    {
+        _lobWidth = int.TryParse(e.Value?.ToString(), out var w) ? w : _lobWidth;
+        return _lineOverBarOn ? PushLineOverBarAsync() : Task.CompletedTask;
+    }
+
+    private async Task PushLineOverBarAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        var points = _lineOverBarOn
+            ? _bars.Select(b => new LineDataPoint(b.Time, b.High)).ToList()
+            : new List<LineDataPoint>();
+        await _chart.SetLineOverBarPrimitiveAsync(_candles, LineOverBarKey, _lobColor, _lobWidth, points);
+    }
+
+    private async Task ToggleMaAsync()
+    {
+        if (_chart is null) return;
+        if (_maHandle is not null)
+        {
+            await _chart.RemoveSeriesAsync(_maHandle);
+            _maHandle = null;
+            _lastAction = "Removed moving average";
+            return;
+        }
+        var ma = MovingAverage(_bars, 10);
+        _maHandle = await _chart.AddLineSeriesAsync(ma, new { color = "#facc15", lineWidth = 2, priceLineVisible = false, lastValueVisible = false });
+        _lastAction = "Added 10-bar moving average";
+    }
+
+    private async Task ToggleVolumeAsync()
+    {
+        if (_chart is null) return;
+        if (_volHandle is not null)
+        {
+            await _chart.RemoveSeriesAsync(_volHandle);
+            _volHandle = null;
+            _lastAction = "Removed volume pane";
+            return;
+        }
+        var vol = _bars.Select(b => new HistogramDataPoint(
+            b.Time,
+            b.Volume ?? 0,
+            b.Close >= b.Open ? "#26a69a80" : "#ef535080")).ToList();
+        _volHandle = await _chart.AddHistogramSeriesAsync(vol, new { priceFormat = new { type = "volume" } }, paneIndex: 1);
+        _lastAction = "Added volume histogram on a second pane";
+    }
+
+    private async Task TogglePriceLineAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        if (_priceLineOn)
+        {
+            await _chart.RemovePriceLineAsync(_candles, PriceLineId);
+            _priceLineOn = false;
+            _lastAction = "Removed price line";
+            return;
+        }
+        var target = Math.Round(_bars.Average(b => b.Close), 2);
+        await _chart.AddPriceLineAsync(_candles, PriceLineId, new PriceLineOptions(
+            target, "#f97316", LineWidth: 2, LineStyle: "Dashed", AxisLabelVisible: true, Title: "avg"));
+        _priceLineOn = true;
+        _lastAction = $"Added dashed price line at {target}";
+    }
+
+    private async Task ToggleThemeAsync()
+    {
+        if (_chart is null) return;
+        _dark = !_dark;
+        await _chart.ApplyOptionsAsync(_dark ? TradingViewChartOptions.DarkTheme : TradingViewChartOptions.LightTheme);
+        _lastAction = $"Switched to {(_dark ? "dark" : "light")} theme";
+    }
+
+    private async Task FitAsync()
+    {
+        if (_chart is null) return;
+        await _chart.FitContentAsync();
+        _lastAction = "Fit content";
+    }
+
+    private async Task ScreenshotAsync()
+    {
+        if (_chart is null) return;
+        var bytes = await _chart.TakeScreenshotAsync();
+        _screenshot = bytes.Length == 0 ? null : $"data:image/png;base64,{Convert.ToBase64String(bytes)}";
+        _lastAction = $"Captured screenshot ({bytes.Length} bytes)";
+    }
+
+    private Task OnCrosshair(CrosshairMoveEvent e)
+    {
+        if (e.Time is { } unix)
+        {
+            var t = DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime.ToString("yyyy-MM-dd");
+            var p = e.Point is { } pt ? $" @ ({pt.X:0}, {pt.Y:0})" : "";
+            _crosshairText = $"{t}{p}";
+        }
+        else
+        {
+            _crosshairText = "—";
+        }
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    private static List<LineDataPoint> MovingAverage(IReadOnlyList<OhlcBar> bars, int window)
+    {
+        var result = new List<LineDataPoint>();
+        double sum = 0;
+        for (var i = 0; i < bars.Count; i++)
+        {
+            sum += bars[i].Close;
+            if (i >= window) sum -= bars[i - window].Close;
+            if (i >= window - 1) result.Add(new LineDataPoint(bars[i].Time, Math.Round(sum / window, 2)));
+        }
+        return result;
+    }
+
+    private static List<OhlcBar> GenerateBars(int count, DateTimeOffset start, int seed)
+    {
+        var rng = new Random(seed);
+        var bars = new List<OhlcBar>(count);
+        var price = 100.0;
+        var day = start;
+        for (var i = 0; i < count; i++)
+        {
+            var drift = (rng.NextDouble() - 0.48) * 2.6;
+            var open = price;
+            var close = Math.Max(2, open + drift);
+            var high = Math.Max(open, close) + rng.NextDouble() * 1.6;
+            var low = Math.Min(open, close) - rng.NextDouble() * 1.6;
+            var volume = Math.Round(600 + rng.NextDouble() * 1800);
+            bars.Add(new OhlcBar(day, Math.Round(open, 2), Math.Round(high, 2), Math.Round(low, 2), Math.Round(close, 2), volume));
+            price = close;
+            day = day.AddDays(1);
+        }
+        return bars;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_chart is not null) await _chart.DisposeAsync();
+    }
+}

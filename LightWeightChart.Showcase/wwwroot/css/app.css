@@ -1,0 +1,167 @@
+:root {
+    color-scheme: dark;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    background: #141414;
+    color: #e6e6e6;
+    font-family: 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+}
+
+h1:focus { outline: none; }
+
+code { color: #22d3ee; font-family: 'Cascadia Code', Consolas, monospace; }
+
+.app-shell {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 1.5rem 1.25rem 4rem;
+}
+
+.hero h1 {
+    margin: 0 0 .25rem;
+    font-size: 1.9rem;
+    letter-spacing: .02em;
+}
+
+.hero p {
+    margin: 0 0 1.25rem;
+    color: #9aa0a6;
+    max-width: 70ch;
+    line-height: 1.5;
+}
+
+.chart-wrap {
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #1e1e1e;
+}
+
+.readout {
+    display: flex;
+    gap: 2rem;
+    flex-wrap: wrap;
+    margin: .75rem .25rem 1.25rem;
+    font-size: .9rem;
+    color: #b8bcc2;
+}
+.readout strong { color: #e6e6e6; }
+
+.panel {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 1rem;
+}
+
+.group {
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    padding: .9rem 1rem 1.1rem;
+    background: #1b1b1b;
+}
+
+.group h3 {
+    margin: 0 0 .75rem;
+    font-size: .95rem;
+    font-weight: 600;
+}
+.group h3 small { color: #7a7f86; font-weight: 400; }
+
+.group label {
+    display: inline-flex;
+    align-items: center;
+    gap: .4rem;
+    margin: .5rem .75rem 0 0;
+    font-size: .82rem;
+    color: #b8bcc2;
+}
+
+button {
+    appearance: none;
+    border: 1px solid #3a3a3a;
+    background: #262626;
+    color: #e6e6e6;
+    padding: .45rem .8rem;
+    margin: 0 .4rem .4rem 0;
+    border-radius: 7px;
+    font-size: .85rem;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease;
+}
+button:hover { background: #303030; border-color: #4a4a4a; }
+button:active { background: #383838; }
+
+input[type=color] {
+    width: 34px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid #3a3a3a;
+    border-radius: 5px;
+    background: #262626;
+    cursor: pointer;
+}
+
+.shot {
+    margin-top: 1.5rem;
+}
+.shot h3 { font-size: .95rem; }
+.shot img {
+    max-width: 100%;
+    border: 1px solid #2a2a2a;
+    border-radius: 8px;
+}
+
+#blazor-error-ui {
+    color-scheme: light only;
+    background: lightyellow;
+    color: #111;
+    bottom: 0;
+    box-shadow: 0 -1px 2px rgba(0, 0, 0, 0.2);
+    box-sizing: border-box;
+    display: none;
+    left: 0;
+    padding: 0.6rem 1.25rem 0.7rem 1.25rem;
+    position: fixed;
+    width: 100%;
+    z-index: 1000;
+}
+#blazor-error-ui .dismiss {
+    cursor: pointer;
+    position: absolute;
+    right: 0.75rem;
+    top: 0.5rem;
+}
+
+.loading-progress {
+    position: absolute;
+    display: block;
+    width: 8rem;
+    height: 8rem;
+    inset: 20vh 0 auto 0;
+    margin: 0 auto 0 auto;
+}
+.loading-progress circle {
+    fill: none;
+    stroke: #2a2a2a;
+    stroke-width: 0.6rem;
+    transform-origin: 50% 50%;
+    transform: rotate(-90deg);
+}
+.loading-progress circle:last-child {
+    stroke: #22d3ee;
+    stroke-dasharray: calc(3.141 * var(--blazor-load-percentage, 0%) * 0.8), 500%;
+    transition: stroke-dasharray 0.05s ease-in-out;
+}
+.loading-progress-text {
+    position: absolute;
+    text-align: center;
+    font-weight: bold;
+    inset: calc(20vh + 3.25rem) 0 auto 0.2rem;
+    color: #e6e6e6;
+}
+.loading-progress-text:after {
+    content: var(--blazor-load-percentage-text, "Loading");
+}

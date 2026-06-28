@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="LightWeightChart.Showcase/LightWeightChart.Showcase.csproj" />
+  <Project Path="LightWeightChart/LightWeightChart.csproj" />
+</Solution>

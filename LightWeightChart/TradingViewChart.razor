@@ -1,0 +1,236 @@
+@namespace LightWeightChart
+@using System.Text.Json
+@implements IAsyncDisposable
+@inject IJSRuntime JsRuntime
+
+<div @ref="_container" data-chart-guid="@_chartId" class="@CssClass" style="@Style">
+</div>
+
+@code {
+    private readonly string _chartId = Guid.NewGuid().ToString("N");
+    private ElementReference _container;
+    private ChartInterop? _interop;
+    private DotNetObjectReference<TradingViewChart>? _dotnetRef;
+    private bool _initialised;
+
+    [Parameter] public TradingViewChartOptions Options { get; set; } = TradingViewChartOptions.DarkTheme;
+    [Parameter] public string CssClass { get; set; } = "tv-chart";
+    [Parameter] public string Style { get; set; } = "width:100%;height:480px;";
+
+    [Parameter] public EventCallback OnReady { get; set; }
+    [Parameter] public EventCallback<CrosshairMoveEvent> OnCrosshairMove { get; set; }
+    [Parameter] public EventCallback<ChartClickEvent> OnClick { get; set; }
+    [Parameter] public EventCallback<VisibleTimeRangeChangedEvent> OnVisibleTimeRangeChanged { get; set; }
+    [Parameter] public EventCallback<VisibleLogicalRangeChangedEvent> OnVisibleLogicalRangeChanged { get; set; }
+
+    public string ChartId => _chartId;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _initialised) return;
+        _initialised = true;
+        _interop = new ChartInterop(JsRuntime);
+        _dotnetRef = DotNetObjectReference.Create(this);
+        await _interop.CreateChartAsync(_chartId, _container, Options);
+        if (OnCrosshairMove.HasDelegate)
+            await SubscribeAsync("crosshairMove");
+        if (OnClick.HasDelegate)
+            await SubscribeAsync("click");
+        if (OnVisibleTimeRangeChanged.HasDelegate)
+            await SubscribeAsync("visibleTimeRangeChanged");
+        if (OnVisibleLogicalRangeChanged.HasDelegate)
+            await SubscribeAsync("visibleLogicalRangeChanged");
+        if (OnReady.HasDelegate)
+            await OnReady.InvokeAsync();
+    }
+
+    private async Task SubscribeAsync(string eventName)
+    {
+        if (_interop is null || _dotnetRef is null) return;
+        var subscriptionId = Guid.NewGuid().ToString("N");
+        await _interop.SubscribeAsync(_chartId, eventName, subscriptionId, _dotnetRef);
+    }
+
+    public ValueTask<SeriesHandle> AddCandlestickSeriesAsync(IEnumerable<OhlcBar> bars, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Candlestick, options, bars.Select(ToCandle), paneIndex);
+
+    public ValueTask<SeriesHandle> AddLineSeriesAsync(IEnumerable<LineDataPoint> points, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Line, options, points.Select(ToLine), paneIndex);
+
+    public ValueTask<SeriesHandle> AddAreaSeriesAsync(IEnumerable<LineDataPoint> points, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Area, options, points.Select(ToLine), paneIndex);
+
+    public ValueTask<SeriesHandle> AddBarSeriesAsync(IEnumerable<OhlcBar> bars, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Bar, options, bars.Select(ToCandle), paneIndex);
+
+    public ValueTask<SeriesHandle> AddHistogramSeriesAsync(IEnumerable<HistogramDataPoint> points, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Histogram, options, points.Select(p => (object)new
+        {
+            time = ToUnixSeconds(p.Time),
+            value = p.Value,
+            color = p.Color,
+        }), paneIndex);
+
+    public ValueTask<SeriesHandle> AddBaselineSeriesAsync(IEnumerable<LineDataPoint> points, object? options = null, int paneIndex = 0)
+        => AddSeriesAsync(SeriesKind.Baseline, options, points.Select(ToLine), paneIndex);
+
+    private async ValueTask<SeriesHandle> AddSeriesAsync(SeriesKind kind, object? options, IEnumerable<object> data, int paneIndex)
+    {
+        var seriesId = Guid.NewGuid().ToString("N");
+        if (_interop is not null)
+            await _interop.AddSeriesAsync(_chartId, seriesId, kind, options, data, paneIndex);
+        return new SeriesHandle(_chartId, seriesId);
+    }
+
+    public ValueTask SetSeriesDataAsync(SeriesHandle handle, IEnumerable<OhlcBar> bars) =>
+        _interop?.SetSeriesDataAsync(handle.ChartId, handle.SeriesId, bars.Select(ToCandle))
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask SetSeriesDataAsync(SeriesHandle handle, IEnumerable<LineDataPoint> points) =>
+        _interop?.SetSeriesDataAsync(handle.ChartId, handle.SeriesId, points.Select(ToLine))
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask UpdateBarAsync(SeriesHandle handle, OhlcBar bar) =>
+        _interop?.UpdateSeriesAsync(handle.ChartId, handle.SeriesId, ToCandle(bar))
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask UpdateLineAsync(SeriesHandle handle, LineDataPoint point) =>
+        _interop?.UpdateSeriesAsync(handle.ChartId, handle.SeriesId, ToLine(point))
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask SetMarkersAsync(SeriesHandle handle, IEnumerable<Marker> markers) =>
+        _interop?.SetMarkersAsync(handle.ChartId, handle.SeriesId, markers)
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask AddPriceLineAsync(SeriesHandle handle, string lineId, PriceLineOptions options) =>
+        _interop?.AddPriceLineAsync(handle.ChartId, handle.SeriesId, lineId, options)
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask PinPriceScaleAsync(SeriesHandle handle, double minValue, double maxValue) =>
+        _interop?.PinPriceScaleAsync(handle.ChartId, handle.SeriesId, minValue, maxValue)
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask SetLineOverBarPrimitiveAsync(SeriesHandle anchor, string key, string color, double lineWidthPx, IEnumerable<LineDataPoint> points) =>
+        _interop?.SetLineOverBarPrimitiveAsync(anchor.ChartId, anchor.SeriesId, key, color, lineWidthPx, points)
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask RemovePriceLineAsync(SeriesHandle handle, string lineId) =>
+        _interop?.RemovePriceLineAsync(handle.ChartId, handle.SeriesId, lineId)
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask RemoveSeriesAsync(SeriesHandle handle) =>
+        _interop?.RemoveSeriesAsync(handle.ChartId, handle.SeriesId) ?? ValueTask.CompletedTask;
+
+    public ValueTask FitContentAsync() =>
+        _interop?.FitContentAsync(_chartId) ?? ValueTask.CompletedTask;
+
+    public ValueTask SetVisibleRangeAsync(DateTimeOffset from, DateTimeOffset to) =>
+        _interop?.SetVisibleRangeAsync(_chartId, new TimeRange(ToUnixSeconds(from), ToUnixSeconds(to)))
+            ?? ValueTask.CompletedTask;
+
+    public ValueTask<BarsInfo?> BarsInLogicalRangeAsync(SeriesHandle handle, double from, double to) =>
+        _interop?.BarsInLogicalRangeAsync(handle.ChartId, handle.SeriesId, from, to)
+            ?? ValueTask.FromResult<BarsInfo?>(null);
+
+    public ValueTask ApplyOptionsAsync(TradingViewChartOptions options) =>
+        _interop?.ApplyTradingViewChartOptionsAsync(_chartId, options) ?? ValueTask.CompletedTask;
+
+    public async ValueTask<byte[]> TakeScreenshotAsync()
+    {
+        if (_interop is null) return Array.Empty<byte>();
+        var dataUrl = await _interop.TakeScreenshotAsync(_chartId);
+        if (string.IsNullOrEmpty(dataUrl)) return Array.Empty<byte>();
+        var prefix = "base64,";
+        var idx = dataUrl.IndexOf(prefix, StringComparison.Ordinal);
+        if (idx < 0) return Array.Empty<byte>();
+        return Convert.FromBase64String(dataUrl[(idx + prefix.Length)..]);
+    }
+
+    [JSInvokable]
+    public async Task OnChartEvent(string eventName, JsonElement payload)
+    {
+        switch (eventName)
+        {
+            case "crosshairMove":
+                await OnCrosshairMove.InvokeAsync(ParseCrosshair(payload));
+                break;
+            case "click":
+                await OnClick.InvokeAsync(ParseClick(payload));
+                break;
+            case "visibleTimeRangeChanged":
+                await OnVisibleTimeRangeChanged.InvokeAsync(ParseTimeRange(payload));
+                break;
+            case "visibleLogicalRangeChanged":
+                await OnVisibleLogicalRangeChanged.InvokeAsync(ParseLogicalRange(payload));
+                break;
+        }
+    }
+
+    private static VisibleLogicalRangeChangedEvent ParseLogicalRange(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return new(null, null);
+        double? from = el.TryGetProperty("from", out var f) && f.ValueKind == JsonValueKind.Number
+            ? f.GetDouble() : null;
+        double? to = el.TryGetProperty("to", out var t) && t.ValueKind == JsonValueKind.Number
+            ? t.GetDouble() : null;
+        return new(from, to);
+    }
+
+    private static CrosshairMoveEvent ParseCrosshair(JsonElement el) =>
+        new(ReadLong(el, "time"), ReadPoint(el));
+
+    private static ChartClickEvent ParseClick(JsonElement el) =>
+        new(ReadLong(el, "time"), ReadPoint(el));
+
+    private static VisibleTimeRangeChangedEvent ParseTimeRange(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return new(null, null);
+        long? from = el.TryGetProperty("from", out var f) && f.ValueKind == JsonValueKind.Number
+            ? f.GetInt64() : null;
+        long? to = el.TryGetProperty("to", out var t) && t.ValueKind == JsonValueKind.Number
+            ? t.GetInt64() : null;
+        return new(from, to);
+    }
+
+    private static long? ReadLong(JsonElement el, string property) =>
+        el.ValueKind == JsonValueKind.Object
+            && el.TryGetProperty(property, out var v)
+            && v.ValueKind == JsonValueKind.Number
+            ? v.GetInt64() : null;
+
+    private static ChartPoint? ReadPoint(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object || !el.TryGetProperty("point", out var pt) ||
+            pt.ValueKind != JsonValueKind.Object) return null;
+        var x = pt.TryGetProperty("x", out var xv) ? xv.GetDouble() : 0d;
+        var y = pt.TryGetProperty("y", out var yv) ? yv.GetDouble() : 0d;
+        return new ChartPoint(x, y);
+    }
+
+    private static object ToCandle(OhlcBar bar) => new
+    {
+        time = ToUnixSeconds(bar.Time),
+        open = bar.Open,
+        high = bar.High,
+        low = bar.Low,
+        close = bar.Close,
+    };
+
+    private static object ToLine(LineDataPoint pt) => new
+    {
+        time = ToUnixSeconds(pt.Time),
+        value = pt.Value,
+    };
+
+    public static long ToUnixSeconds(DateTimeOffset time) => time.ToUnixTimeSeconds();
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_interop is not null)
+        {
+            try { await _interop.DisposeChartAsync(_chartId); } catch (JSDisconnectedException) { }
+            await _interop.DisposeAsync();
+        }
+        _dotnetRef?.Dispose();
+    }
+}
