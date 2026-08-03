@@ -61,6 +61,15 @@ public record Marker(
     string Shape,
     string? Text = null);
 
+public record IconMarker(
+    DateTimeOffset Time,
+    string Position,
+    string Color,
+    string IconHex,
+    double Size = 16,
+    string Variant = IconVariants.Solid,
+    string? Text = null);
+
 public record PriceLineOptions(
     double Price,
     string? Color = null,
@@ -95,4 +104,11 @@ public static class MarkerShapes
     public const string Triangle = "triangle";
     public const string ArrowUp = "arrowUp";
     public const string ArrowDown = "arrowDown";
+}
+
+public static class IconVariants
+{
+    public const string Solid = "solid";
+    public const string Regular = "regular";
+    public const string Brands = "brands";
 }

@@ -34,6 +34,38 @@ async function ensureLightweightCharts() {
     return window.LightweightCharts;
 }
 
+// Font Awesome Free (bundled in the RCL) drives icon markers. Canvas
+// fillText does NOT trigger CSS @font-face loading, so we inject the
+// stylesheet once and explicitly await document.fonts.load for each face
+// before the first draw — otherwise glyphs paint as tofu on a cold load.
+const FA_VARIANTS = {
+    solid: { family: 'Font Awesome 7 Free', weight: '900' },
+    regular: { family: 'Font Awesome 7 Free', weight: '400' },
+    brands: { family: 'Font Awesome 7 Brands', weight: '400' },
+};
+
+let fontAwesomeReady = null;
+function ensureFontAwesome() {
+    if (fontAwesomeReady) return fontAwesomeReady;
+    fontAwesomeReady = (async () => {
+        if (!document.querySelector('link[data-fa-markers]')) {
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = '/_content/LightWeightChart/lib/fontawesome/font-awesome-markers.css';
+            link.dataset.faMarkers = 'true';
+            document.head.appendChild(link);
+        }
+        try {
+            await Promise.all([
+                document.fonts.load('900 16px "Font Awesome 7 Free"'),
+                document.fonts.load('400 16px "Font Awesome 7 Free"'),
+                document.fonts.load('400 16px "Font Awesome 7 Brands"'),
+            ]);
+        } catch (_) { /* draw still attempts; font-display:block avoids tofu */ }
+    })();
+    return fontAwesomeReady;
+}
+
 const charts = new Map();
 const series = new Map();
 const subscriptions = new Map();
@@ -384,6 +416,160 @@ export function setLineOverBarPrimitive(guid, anchorSeriesId, key, color, lineWi
     lineOverBars.set(mapKey, { primitive, anchorSeriesId });
 }
 
+// Icon markers are a separate custom primitive from the built-in
+// createSeriesMarkers layer. Keyed `${guid}|${key}` like lineOverBars:
+// first call attaches, later calls swap the marker array via setData.
+const iconMarkers = new Map();
+
+// Renders Font Awesome glyphs anchored to bars. Anchor price per position:
+// OHLC bars use high (aboveBar), low (belowBar) or mid (inBar); single-value
+// series use `value`. Markers sharing a (time, position) stack away from the
+// bar so they don't overlap. Coordinates recompute every paint so glyphs
+// track zoom/pan, matching LineOverBarPaneView.
+class IconMarkerPaneView {
+    constructor() {
+        this._items = [];
+    }
+    update(state) {
+        this._series = state.series;
+        this._chart = state.chart;
+        const ts = state.chart.timeScale();
+        const priceMap = new Map();
+        const data = typeof state.series.data === 'function' ? state.series.data() : [];
+        for (const bar of data) priceMap.set(bar.time, bar);
+
+        const anchorPrice = (bar, position) => {
+            if (bar == null) return null;
+            if (typeof bar.value === 'number') return bar.value;
+            if (position === 'aboveBar') return bar.high;
+            if (position === 'belowBar') return bar.low;
+            return (bar.high + bar.low) / 2;
+        };
+
+        const stackCounters = new Map();
+        this._items = [];
+        for (const m of state.markers) {
+            const bar = priceMap.get(m.time);
+            const price = anchorPrice(bar, m.position);
+            if (price == null) continue;
+            const x = ts.timeToCoordinate(m.time);
+            const y = state.series.priceToCoordinate(price);
+            if (x === null || y === null) continue;
+            const groupKey = `${m.time}|${m.position}`;
+            const stackIndex = stackCounters.get(groupKey) || 0;
+            stackCounters.set(groupKey, stackIndex + 1);
+            const variant = FA_VARIANTS[m.variant] || FA_VARIANTS.solid;
+            this._items.push({
+                x,
+                y,
+                size: m.size > 0 ? m.size : 16,
+                color: m.color || '#000000',
+                family: variant.family,
+                weight: variant.weight,
+                glyph: String.fromCodePoint(parseInt(m.hex, 16)),
+                text: m.text || null,
+                position: m.position,
+                stackIndex,
+            });
+        }
+    }
+    renderer() {
+        const items = this._items;
+        return {
+            draw(target) {
+                target.useBitmapCoordinateSpace(scope => {
+                    const ctx = scope.context;
+                    const hr = scope.horizontalPixelRatio;
+                    const vr = scope.verticalPixelRatio;
+                    ctx.textAlign = 'center';
+                    for (const it of items) {
+                        const px = it.x * hr;
+                        const sizePx = it.size * vr;
+                        const marginPx = 4 * vr;
+                        const gapPx = 4 * vr;
+                        const stackPx = it.stackIndex * (sizePx + gapPx);
+                        ctx.font = `${it.weight} ${Math.round(sizePx)}px "${it.family}"`;
+                        ctx.fillStyle = it.color;
+                        let glyphY;
+                        let labelY;
+                        let labelBaseline;
+                        if (it.position === 'aboveBar') {
+                            ctx.textBaseline = 'bottom';
+                            glyphY = it.y * vr - marginPx - stackPx;
+                            labelY = glyphY - sizePx - 2 * vr;
+                            labelBaseline = 'bottom';
+                        } else if (it.position === 'belowBar') {
+                            ctx.textBaseline = 'top';
+                            glyphY = it.y * vr + marginPx + stackPx;
+                            labelY = glyphY + sizePx + 2 * vr;
+                            labelBaseline = 'top';
+                        } else {
+                            ctx.textBaseline = 'middle';
+                            glyphY = it.y * vr;
+                            labelY = glyphY + sizePx * 0.5 + 2 * vr;
+                            labelBaseline = 'top';
+                        }
+                        ctx.fillText(it.glyph, px, glyphY);
+                        if (it.text) {
+                            ctx.font = `${Math.round(11 * vr)}px sans-serif`;
+                            ctx.textBaseline = labelBaseline;
+                            ctx.fillText(it.text, px, labelY);
+                        }
+                    }
+                });
+            },
+        };
+    }
+    zOrder() { return 'top'; }
+}
+
+class IconMarkerPrimitive {
+    constructor(initial) {
+        this._state = initial;
+        this._view = new IconMarkerPaneView();
+        this._view.update(initial);
+    }
+    attached(param) {
+        this._state.series = param.series;
+        this._state.chart = param.chart;
+        this._view.update(this._state);
+    }
+    detached() { }
+    setData(markers) {
+        this._state.markers = markers || [];
+        this._view.update(this._state);
+        if (this._state.chart && typeof this._state.chart.applyOptions === 'function') {
+            // No explicit redraw API in v5 — nudge a repaint with a no-op option.
+            this._state.chart.applyOptions({});
+        }
+    }
+    updateAllViews() { this._view.update(this._state); }
+    paneViews() { return [this._view]; }
+}
+
+export async function setIconMarkersPrimitive(guid, anchorSeriesId, key, markers) {
+    const handle = charts.get(guid);
+    const map = series.get(guid);
+    const anchor = map ? map.get(anchorSeriesId) : null;
+    if (!handle || !anchor) return;
+    await ensureFontAwesome();
+
+    const mapKey = `${guid}|${key}`;
+    const entry = iconMarkers.get(mapKey);
+    if (entry) {
+        entry.primitive.setData(markers);
+        return;
+    }
+    const state = {
+        series: anchor,
+        chart: handle.api,
+        markers: markers || [],
+    };
+    const primitive = new IconMarkerPrimitive(state);
+    anchor.attachPrimitive(primitive);
+    iconMarkers.set(mapKey, { primitive, anchorSeriesId });
+}
+
 export function removeSeries(guid, seriesId) {
     const handle = charts.get(guid);
     const map = series.get(guid);
@@ -392,6 +578,11 @@ export function removeSeries(guid, seriesId) {
         handle.api.removeSeries(s);
         map.delete(seriesId);
         seriesMarkers.delete(`${guid}|${seriesId}`);
+        for (const key of [...iconMarkers.keys()]) {
+            if (iconMarkers.get(key).anchorSeriesId === seriesId && key.startsWith(`${guid}|`)) {
+                iconMarkers.delete(key);
+            }
+        }
     }
 }
 
@@ -472,6 +663,9 @@ export function disposeChart(guid) {
     }
     for (const key of [...seriesMarkers.keys()]) {
         if (key.startsWith(`${guid}|`)) seriesMarkers.delete(key);
+    }
+    for (const key of [...iconMarkers.keys()]) {
+        if (key.startsWith(`${guid}|`)) iconMarkers.delete(key);
     }
 }
 

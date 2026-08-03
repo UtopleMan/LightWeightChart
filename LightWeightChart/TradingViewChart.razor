@@ -114,6 +114,10 @@
         _interop?.SetLineOverBarPrimitiveAsync(anchor.ChartId, anchor.SeriesId, key, color, lineWidthPx, points)
             ?? ValueTask.CompletedTask;
 
+    public ValueTask SetIconMarkersPrimitiveAsync(SeriesHandle anchor, string key, IEnumerable<IconMarker> markers) =>
+        _interop?.SetIconMarkersPrimitiveAsync(anchor.ChartId, anchor.SeriesId, key, markers)
+            ?? ValueTask.CompletedTask;
+
     public ValueTask RemovePriceLineAsync(SeriesHandle handle, string lineId) =>
         _interop?.RemovePriceLineAsync(handle.ChartId, handle.SeriesId, lineId)
             ?? ValueTask.CompletedTask;

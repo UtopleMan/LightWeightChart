@@ -101,6 +101,27 @@ public sealed class ChartInterop : IAsyncDisposable
         await module.InvokeVoidAsync("setLineOverBarPrimitive", chartId, anchorSeriesId, key, color, lineWidthPx, wire);
     }
 
+    public async ValueTask SetIconMarkersPrimitiveAsync(
+        string chartId, string anchorSeriesId, string key, IEnumerable<IconMarker> markers)
+    {
+        if (module is null) return;
+
+        var wire = markers
+            .OrderBy(m => m.Time)
+            .Select(m => new
+            {
+                time = m.Time.ToUnixTimeSeconds(),
+                position = m.Position,
+                color = m.Color,
+                hex = m.IconHex,
+                size = m.Size,
+                variant = m.Variant,
+                text = m.Text,
+            })
+            .ToArray();
+        await module.InvokeVoidAsync("setIconMarkersPrimitive", chartId, anchorSeriesId, key, wire);
+    }
+
     public async ValueTask RemoveSeriesAsync(string chartId, string seriesId)
     {
         if (module is null) return;

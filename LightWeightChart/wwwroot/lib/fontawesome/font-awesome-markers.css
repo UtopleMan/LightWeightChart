@@ -1,0 +1,27 @@
+/* Font Awesome Free 7.3.1 subset for canvas icon markers.
+   Only the three webfont faces are declared; the FA utility classes are not
+   needed because glyphs are drawn directly via canvas fillText. */
+
+@font-face {
+    font-family: "Font Awesome 7 Free";
+    font-style: normal;
+    font-weight: 900;
+    font-display: block;
+    src: url("./fa-solid-900.woff2") format("woff2");
+}
+
+@font-face {
+    font-family: "Font Awesome 7 Free";
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url("./fa-regular-400.woff2") format("woff2");
+}
+
+@font-face {
+    font-family: "Font Awesome 7 Brands";
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+    src: url("./fa-brands-400.woff2") format("woff2");
+}
