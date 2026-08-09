@@ -1,0 +1,316 @@
+# Drawing Tools (data-driven + user-drawn)
+
+Bring the full **`lightweight-charts-drawing`** library (the user's own repo — copy freely)
+into the LightWeightChart Blazor component so the chart supports **both** modes:
+**user-drawn** (interactive: pick a tool, draw with the mouse, select/drag/delete) **and
+data-driven** (C# creates/updates drawings from typed records). All **68 tools** usable;
+**typed C# records for every tool**; user-drawn drawings **round-trip to C# for
+save/restore**. Done as part of migrating the JS interop to **TypeScript + Vite**.
+
+## Context (read this first, future agent)
+
+### The repo today
+- Blazor RCL `LightWeightChart/` wrapping TradingView lightweight-charts **v5.0.7**, plus
+  demo app `LightWeightChart.Showcase/` (Blazor WASM). No unit-test project.
+- Today lightweight-charts is a **vendored UMD bundle** at
+  `LightWeightChart/wwwroot/lib/lightweight-charts/lightweight-charts.standalone.production.js`,
+  attached to the `window.LightweightCharts` global and loaded by a script-injection dance
+  (`ensureLightweightCharts()` in the interop).
+- The interop is one hand-written vanilla-JS file,
+  `LightWeightChart/wwwroot/js/lightweight-charts-interop.js`, loaded from C# as an ES
+  module: `ChartInterop.cs:9` → `import("./_content/LightWeightChart/js/lightweight-charts-interop.js")`.
+  **Every export it names is C#-invoked** (createChart, applyChartOptions,
+  applyTimeScaleOptions, applyPriceScaleOptions, fitContent, setVisibleRange,
+  setVisibleLogicalRange, barsInLogicalRange, addSeries, setSeriesData, pinPriceScale,
+  updateSeries, setMarkers, addPriceLine, removePriceLine, setLineOverBarPrimitive,
+  setIconMarkersPrimitive, removeSeries, subscribe, unsubscribe, takeScreenshot,
+  disposeChart, `_liveChartCount`, `_liveSubscriptionCount`). The TS build MUST re-emit a
+  single ES module at the **same path** with the **same export names** so the existing
+  `ChartInterop.cs` methods keep working unchanged.
+- Existing custom primitives to mirror for the **data-driven** style: `LineOverBar*` and
+  `IconMarker*` in the interop. Keyed `${guid}|${key}` Map; first call
+  `series.attachPrimitive(...)`, later calls swap via `setData`; redraw nudged with
+  `chart.applyOptions({})`; all canvas work inside `target.useBitmapCoordinateSpace(...)`
+  scaled by pixel ratios; cleanup in `removeSeries` + `disposeChart`.
+- The Blazor component `TradingViewChart.razor` renders the chart container
+  `<div @ref="_container" data-chart-guid="@_chartId">` — this element is what the
+  drawing library's `DrawingManager` attaches its mouse listeners to.
+
+### The drawing library (user's own — copy directly, no license concern)
+- Source: `github.com/deepentropy/lightweight-charts-drawing` (TypeScript, 158 files, **68
+  tools**, peer dep `lightweight-charts ^5.0.0`, runtime dep `fancy-canvas ^2.1.0`).
+- Architecture:
+  - `src/core/drawing-manager.ts` — **`DrawingManager`**: `attach(chart, series, container)`
+    / `detach()`; subscribes `chart.subscribeClick` + container `mousedown/mousemove/mouseup`;
+    owns create/select/drag, hit-testing, JSON `export`/`import`, and event emission
+    (`DrawingEventType`, e.g. `'drawing:selected'`, via `on(type, cb)`).
+  - Each tool = a `Drawing` subclass (`src/core/drawing.ts` base) holding anchors + state +
+    hit-test, paired with an `IPrimitivePaneView` (`*-pane-view.ts`) doing the canvas render.
+  - `src/interaction/` — `InteractionHandler` FSM variants (single/two/three-point) for
+    placing anchors.
+  - `src/registry/tool-registry.ts` — maps tool ids → tool definitions/categories.
+  - `src/rendering/` — canvas utils + preview renderers + `DrawingPaneView`.
+  - `src/core/types.ts` — `SerializedDrawing`, `DrawingStyle`, `DrawingOptions`, `Anchor`,
+    `Point`, `DrawingToolDefinition`, `DrawingCategory`, etc. **Read this + tool-registry
+    first when building the C# typed model** — the `type` id and options per tool are the
+    source of truth for the enum + records + mapping.
+- Tool categories (counts): Lines (8), Channels (4), Pitchforks (4), Fibonacci (11),
+  Gann (4), Forecasting/Measurement (8), Shapes (11), Annotations (14). Full file tree is
+  in the repo under `src/tools/<category>/<tool>.ts` + `<tool>-pane-view.ts`.
+
+### Decisions (current — supersede earlier ones)
+- **Both modes:** user-drawn (interactive) AND data-driven (C# typed records).
+- **Copy** their `src/` into `LightWeightChart/src/` (the user owns the code). Build it
+  together with our migrated interop into one Vite ES bundle. No npm dep, no submodule.
+- **All 68 tools** usable for user-drawing via the `DrawingManager` + tool registry.
+- **Typed C# records for every tool** (no opaque JSON in the public API). A typed
+  `DrawingTool` enum (68 members) selects the active tool; user-drawn and data-driven
+  drawings are both represented as typed `Drawing` records; save/restore is a typed
+  `IReadOnlyList<Drawing>` (our own System.Text.Json polymorphic (de)serialization maps to
+  the library's `SerializedDrawing` on the JS↔C# wire).
+- **Round-trip persistence:** `DrawingManager` events (created/updated/removed/selected)
+  surface serialized drawings to C# as typed records; `GetDrawingsAsync()` /
+  `LoadDrawingsAsync(records)` save & restore.
+- **Toolchain:** TypeScript + Vite, npm. MSBuild target auto-builds on `dotnet build`
+  (`npm ci` when `node_modules` missing, then `npm run build`); built ES bundle **committed**
+  to `wwwroot/js/`.
+- **Runtime unification (technical call, flag if user vetoes):** add
+  `lightweight-charts@5.0.7` + `fancy-canvas` as npm deps and **bundle them into our one ES
+  module** via Vite; retire the vendored UMD file + `window.LightweightCharts` global +
+  script-injection. One version, one bundle, and the copied library's `from 'lightweight-charts'`
+  / `from 'fancy-canvas'` imports resolve with no shim. (Alternative if vetoed: keep the
+  vendored UMD global and add a Vite alias mapping the `lightweight-charts` import to the
+  global — more moving parts.)
+
+### Superseded (do NOT follow — kept for history)
+Earlier answers of "clean-room reimplement", "data-driven only", and "starter subset" were
+**reversed** by the user: it's their code (copy it), interactivity is required, and all 68
+tools are in scope. Ignore any earlier plan text implying otherwise.
+
+### Conventions (AGENTS.md)
+- C#: no comments except "why" edge cases; primary constructors; records for DTOs;
+  file-scoped namespaces; **no underscore prefixes**; language keywords; Allman braces;
+  4-space indent; latest C#/.NET 10 features; explicit mappings (no AutoMapper).
+- TS: match the copied library's own style (its classes use `_field` privates — a C#-only
+  rule, fine in TS).
+- Commits `type: description`. **Never mention AI/Claude/Anthropic** anywhere. Always work
+  on a branch.
+
+## For Future Agents
+As work proceeds: mark checkboxes `- [x]` as items complete; when a phase is done,
+set its status to `Complete` and write its **Phase Summary** (what was done, key
+decisions, anything needed to continue with zero context); run the phase's
+**Verification Plan** and record the result before moving on. When all phases are
+done, fill in **Final Recap** and **Deployment Plan**.
+
+## Phase 1: TS + Vite toolchain, copy library source, migrate interop → TS
+Status: Complete
+
+Unify the runtime on bundled npm packages, copy the drawing library in, migrate our interop
+to TS — one Vite ES bundle at the existing path. **Behavior-preserving for existing
+features** (the regression gate is the point). No drawing wiring yet.
+
+- [x] Confirm Node toolchain: `node -v`, `npm -v` succeed. **node v26.5.0, npm 11.17.0.**
+- [x] `git checkout -b feature/drawing-tools`.
+- [x] `LightWeightChart/package.json`: `"private":true`, `"type":"module"`; scripts
+      `build`/`typecheck`/`dev`; deps `lightweight-charts@5.0.7`, `fancy-canvas@^2.1.0`;
+      devDeps `typescript@^5.7.2`, `vite@^6.0.3`. `npm install` → `package-lock.json`.
+- [x] `LightWeightChart/tsconfig.json`: strict, ES2020, ESNext, bundler resolution, noEmit,
+      isolatedModules, skipLibCheck, `include:["src"]` (mirrors the library's own tsconfig
+      minus `noUnusedLocals`/`noUnusedParameters` to reduce interop friction).
+- [x] `LightWeightChart/vite.config.ts`: lib es, entry `src/index.ts`, output
+      `wwwroot/js/lightweight-charts-interop.js`, `emptyOutDir:false`, `minify:false`, LC +
+      fancy-canvas bundled in (not external).
+- [x] Copied the library `src/` (158 TS files) into `LightWeightChart/src/drawing/`
+      (core/interaction/registry/rendering/tools preserved).
+- [x] Migrated the interop to `src/interop/interop.ts`, swapping the
+      `window.LightweightCharts` global + `ensureLightweightCharts()` script injection for
+      `import * as LC from 'lightweight-charts'` (used `(LC as any)[`${kind}Series`]`,
+      `LC.createChart`, `LC.createSeriesMarkers`, `LC.LineStyle`).
+- [x] `LightWeightChart/src/index.ts` re-exports the full interop surface.
+- [x] `LightWeightChart.csproj`: `BuildInteropJs` target (npm ci when node_modules missing +
+      npm run build) `BeforeTargets="ResolveStaticWebAssetsInputs;BeforeBuild"`, incremental
+      via `Inputs="@(InteropSrc)"`/`Outputs`.
+- [x] `.gitignore`: added `node_modules/`, `*.tsbuildinfo`; built bundle stays tracked.
+- [x] Removed the vendored UMD `lightweight-charts.standalone.production.js` (git rm).
+
+### Verification Plan
+- `cd LightWeightChart && npm ci && npm run typecheck` → 0 errors (includes the copied
+  library type-checking clean).
+- `npm run build` → writes `wwwroot/js/lightweight-charts-interop.js`; its export list
+  includes every C#-invoked name.
+- `dotnet build LightWeightChart.slnx` → `BuildInteropJs` runs; Build succeeded, 0 warnings.
+- **Regression gate:** showcase Home renders candles + existing marker/icon/line-over-bar
+  features still work.
+
+### Phase Summary
+Toolchain + migration landed and **fully verified**. The RCL now builds its JS from
+TypeScript under `LightWeightChart/src/` (`interop/` = our ported interop, `drawing/` = the
+copied library) into a single ~272 kB ES module at the unchanged path
+`wwwroot/js/lightweight-charts-interop.js`; `ChartInterop.cs` was **not touched**.
+
+**Key deviations from the plan (intentional):**
+- **Interop is one module** (`src/interop/interop.ts`), not the suggested multi-file split.
+  It's a near-1:1 behavior-preserving port of the old JS; a single file kept the diff
+  reviewable and the risk low. Split later if it grows.
+- **Runtime unified on bundled npm `lightweight-charts@5.0.7`** (the flagged decision). The
+  vendored UMD + `window.LightweightCharts` global + script injection are **gone**; nothing
+  in the repo referenced them (grep-verified before removal). Added two tiny exported
+  helpers `_getChartHandle` / `_getSeries` for the Phase 2 drawing module to resolve handles.
+
+**Verification results (all passed):**
+- `tsc --noEmit` → exit 0, no errors (interop + all 158 copied library files typecheck).
+- `vite build` → exit 0, `wwwroot/js/lightweight-charts-interop.js` 272.49 kB; export block
+  lists all 24 C#-invoked names + `_getChartHandle`/`_getSeries`.
+- `dotnet build LightWeightChart.slnx` → Build succeeded, **0 warnings, 0 errors**; the
+  `BuildInteropJs` MSBuild target confirmed firing on TS change (touch → vite ran → rebuilt)
+  and correctly skipping when up-to-date (incremental).
+- **Regression gate (headless Chrome via CDP, real-time boot):** showcase Home rendered 7
+  chart canvases with candlesticks, price scale, time axis, crosshair, "Chart ready — 180
+  daily bars"; clicking **Buy / sell signals** drew BUY/SELL markers (`setMarkers` →
+  `createSeriesMarkers`), **Icon gallery** and **Show per-bar ticks** (LineOverBar
+  primitive) both fired. **Zero console errors** across load + all three interactions.
+  Screenshots in scratchpad (`showcase2.png` clean chart, `showcase3.png` with markers).
+
+**For the next agent:** Phase 2 wires the `DrawingManager`. Import it from
+`./drawing/core/drawing-manager` (or `./drawing` barrel); create a new `src/interop/drawing.ts`
+module, add its exports to `src/index.ts`. Resolve chart/series via the exported
+`_getChartHandle(guid)` / `_getSeries(guid, seriesId)` from `interop.ts`. Integration template
+is the library's `demo/main.ts` (cloned at
+`scratchpad/lwcd/demo/main.ts`): `new DrawingManager()` → `.attach(chart, series, container)`;
+tool placement is done app-side (container click → `timeScale().coordinateToTime` +
+`series.coordinateToPrice` → accumulate `{time,price}` anchors → `getToolRegistry().createDrawing(toolType, id, anchors, style)` → `manager.addDrawing(d)`); manager owns
+select/drag of existing drawings + events (`manager.on('drawing:added'|'drawing:removed'|'drawing:selected', cb)`, `addDrawing`/`removeDrawing`/`selectDrawing`/`getSelectedDrawing`/`getAllDrawings`/`clearAll`). Anchor = `{ time, price }`. `requiredAnchors` per tool from the registry.
+
+## Phase 2: Interactive drawing core (DrawingManager wired end-to-end)
+Status: Not started
+
+Get **user-drawing** working with round-trip to C#, proven across drawing shapes, before
+enumerating all 68 typed records. Use a representative subset of typed records spanning each
+anchor arity (a 2-point line, a 1-point annotation, a 3-point pitchfork, a multi-anchor fib)
+so the wire + mapping is proven for every shape.
+
+- [ ] TS `src/interop/drawing.ts`: create/hold one `DrawingManager` per chart guid
+      (module-level Map). Exports:
+      - `enableDrawing(guid, anchorSeriesId)` → new DrawingManager, `attach(chart, series, container)`.
+      - `disableDrawing(guid)` → `detach()` + drop.
+      - `setActiveTool(guid, toolId)` / `clearActiveTool(guid)`.
+      - `deleteSelectedDrawing(guid)`, `clearDrawings(guid)`.
+      - `getDrawings(guid)` → the library's serialized array; `loadDrawings(guid, serialized)`.
+      - subscribe to `DrawingManager` events; forward to C# via a `DotNetObjectReference`
+        (mirror the existing `subscribe`/`OnChartEvent` pattern) as
+        `OnDrawingEvent(type, serializedDrawingJson)`.
+      - wire cleanup into `disposeChart`.
+      Re-export all from `src/index.ts`.
+- [ ] C# `Models/DrawingModels.cs` (new file): `DrawingTool` enum (all 68 members, ids
+      matching `tool-registry.ts`); abstract `Drawing` base (Id, Tool, Style); `DrawingStyle`
+      record; `DrawingPoint`(Time, Price); `DrawingEventKind`; plus the **representative
+      subset** of concrete records for this phase. Polymorphic (de)serialization to/from the
+      library's `SerializedDrawing` shape (System.Text.Json converter or explicit switch —
+      no AutoMapper).
+- [ ] C# `ChartInterop.cs`: `EnableDrawingAsync`, `DisableDrawingAsync`,
+      `SetActiveToolAsync(chartId, string toolId)`, `DeleteSelectedDrawingAsync`,
+      `ClearDrawingsAsync`, `GetDrawingsAsync`→`IReadOnlyList<Drawing>`,
+      `LoadDrawingsAsync(IEnumerable<Drawing>)`, `SubscribeDrawingEventsAsync(...)`.
+- [ ] C# `TradingViewChart.razor`: public wrappers — `EnableDrawingAsync(SeriesHandle
+      anchor)`, `SetActiveToolAsync(DrawingTool tool)`, `DeleteSelectedDrawingAsync()`,
+      `ClearDrawingsAsync()`, `GetDrawingsAsync()`, `LoadDrawingsAsync(IEnumerable<Drawing>)`,
+      and `EventCallback<DrawingChangedEvent> OnDrawingChanged` (+ selected/removed). Add a
+      `[JSInvokable] OnDrawingEvent` handler mapping the serialized payload → typed `Drawing`.
+
+### Verification Plan
+- `npm run typecheck && npm run build` → 0 errors; bundle exports the drawing functions.
+- `dotnet build LightWeightChart.slnx` → 0 warnings.
+- Showcase temp controls: enable drawing, `SetActiveToolAsync(DrawingTool.TrendLine)`, draw
+  a line with the mouse → appears; an `OnDrawingChanged` fires with a typed `TrendLineDrawing`;
+  `GetDrawingsAsync()` returns it; reload page + `LoadDrawingsAsync(saved)` restores it;
+  `DeleteSelectedDrawingAsync`/`ClearDrawingsAsync` remove it. Repeat for a 1-point
+  annotation, a 3-point pitchfork, and a fib to prove every anchor arity round-trips. Record
+  observations (browser automation via run/verify skill if available; else manual).
+
+### Phase Summary
+_(write when phase completes)_
+
+## Phase 3: Typed C# records + mapping for all 68 tools
+Status: Not started
+
+Enumerate every tool as a typed record with typed options, and complete the bidirectional
+`SerializedDrawing` ↔ record mapping. Work **by category** (each is an independently
+verifiable slice); group shared anchor shapes on small base records to cut boilerplate.
+
+- [ ] Lines (8): Trend Line, Ray, Info Line, Extended Line, Trend Angle, Horizontal Line,
+      Horizontal Ray, Vertical Line, Cross Line.
+- [ ] Channels (4): Parallel Channel, Regression Trend, Flat Top/Bottom, Disjoint Channel.
+- [ ] Pitchforks (4): Andrews, Schiff, Modified Schiff, Inside.
+- [ ] Fibonacci (11): Retracement, Extension, Channel, Time Zone, Speed Fan, Time Extension,
+      Circles, Spiral, Arcs, Wedge, Pitchfan.
+- [ ] Gann (4): Box, Fan, Square Fixed, Square.
+- [ ] Forecasting/Measurement (8): Long Position, Short Position, Forecast, Bars Pattern,
+      Projection, Price Range, Date Range, Date & Price Range.
+- [ ] Shapes (11): Rectangle, Rotated Rectangle, Circle, Triangle, Ellipse, Arc, Path,
+      Polyline, Curve, Double Curve, Price Range (if shape-category).
+- [ ] Annotations (14): Text, Callout, Anchored Text, Note, Price Note, Price Label, Flag
+      Mark, Pin, Comment, Signpost, Table, Brush, Highlighter, Arrow / Arrow Marker / Arrow
+      Mark Up/Down.
+- [ ] For each: a typed record (anchors as `DrawingPoint`s + typed options), a `DrawingTool`
+      enum member, and both mapping directions. Round-trip test per category.
+
+### Verification Plan
+- `npm run typecheck && npm run build` → 0 errors; `dotnet build` → 0 warnings.
+- Per category: draw each tool (or load a serialized sample), confirm `GetDrawingsAsync`
+  returns the correct typed record and `LoadDrawingsAsync` reproduces it pixel-faithfully.
+  Record any tools whose serialized shape needed special handling.
+
+### Phase Summary
+_(write when phase completes)_
+
+## Phase 4: Data-driven creation API (create/update from C#, no mouse)
+Status: Not started
+
+- [ ] TS: `addDrawing(guid, serialized)` / `updateDrawing(guid, id, serialized)` /
+      `removeDrawing(guid, id)` on the `DrawingManager` (create programmatically, no user
+      interaction). Ensure created drawings emit the same events / are selectable/editable
+      afterward, so the two modes interoperate.
+- [ ] C# `ChartInterop` + `TradingViewChart`: `AddDrawingAsync(Drawing)`,
+      `AddDrawingsAsync(IEnumerable<Drawing>)`, `UpdateDrawingAsync(Drawing)`,
+      `RemoveDrawingAsync(string id)`. Typed records only.
+- [ ] Confirm data-driven drawings and user-drawn drawings coexist (same manager, same store,
+      same save/restore).
+
+### Verification Plan
+- `npm run typecheck && npm run build` → 0 errors; `dotnet build` → 0 warnings.
+- Showcase: `AddDrawingsAsync([...])` places a trend line + rectangle + fib from C# at fixed
+  `(time, price)`s; they render correctly and are then draggable by the user; `GetDrawingsAsync`
+  includes them. Record observation.
+
+### Phase Summary
+_(write when phase completes)_
+
+## Phase 5: Showcase, docs, end-to-end verification
+Status: Not started
+
+- [ ] `LightWeightChart.Showcase/Pages/Home.razor`: a "Drawing" panel — a tool palette
+      (buttons/dropdown over the `DrawingTool` categories) that calls `SetActiveToolAsync`;
+      "Delete selected" / "Clear"; a "Save" (→ `GetDrawingsAsync`, stash JSON) and "Load"
+      (→ `LoadDrawingsAsync`) pair; a "Add sample drawings" (data-driven) button. Wire
+      `OnDrawingChanged` to a small live list of current drawings.
+- [ ] `README.md`: "Drawing tools" section — both modes; enable drawing; `DrawingTool` enum;
+      typed `Drawing` records + options; events; save/restore; data-driven create/update;
+      note the runtime is now the bundled TS build. Credit/link the source library.
+- [ ] Remove temporary Phase 2/4 demo controls folded into the panel.
+
+### Verification Plan
+- `dotnet build LightWeightChart.slnx -c Release` → 0 warnings.
+- `dotnet run --project LightWeightChart.Showcase`: pick tools across categories and draw
+  them; select/drag/delete work; Save then reload + Load restores; "Add sample drawings"
+  (data-driven) renders and is then editable; existing marker/icon demos still work.
+  Screenshot if automation available; else record manual observation.
+
+### Phase Summary
+_(write when phase completes)_
+
+## Final Recap
+_(write when all phases complete)_
+
+## Deployment Plan
+_(write when all phases complete)_

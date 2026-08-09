@@ -15,4 +15,21 @@
     <PackageReference Include="Microsoft.AspNetCore.Components.Web" Version="10.0.9" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InteropSrc Include="src/**/*.ts" />
+    <InteropSrc Include="package.json;tsconfig.json;vite.config.ts" />
+  </ItemGroup>
+
+  <!-- Build the TypeScript interop + drawing bundle before static web assets are
+       resolved so the freshly built ES module ships as RCL content. Incremental via
+       Inputs/Outputs: skips when no interop source changed. Requires Node/npm. -->
+  <Target Name="BuildInteropJs"
+          BeforeTargets="ResolveStaticWebAssetsInputs;BeforeBuild"
+          Inputs="@(InteropSrc)"
+          Outputs="wwwroot/js/lightweight-charts-interop.js">
+    <Exec Command="npm ci" WorkingDirectory="$(MSBuildProjectDirectory)"
+          Condition="!Exists('$(MSBuildProjectDirectory)/node_modules')" />
+    <Exec Command="npm run build" WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
+
 </Project>
