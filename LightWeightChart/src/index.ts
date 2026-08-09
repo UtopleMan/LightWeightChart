@@ -3,3 +3,4 @@
 // but wired into the bundle in a later phase.
 
 export * from './interop/interop';
+export * from './interop/drawing';

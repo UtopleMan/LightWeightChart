@@ -13,6 +13,7 @@
                       Options="_dark ? TradingViewChartOptions.DarkTheme : TradingViewChartOptions.LightTheme"
                       OnReady="InitChartAsync"
                       OnCrosshairMove="OnCrosshair"
+                      OnDrawingChanged="OnDrawingChanged"
                       Style="width:100%;height:520px;" />
 </section>
 
@@ -58,6 +59,29 @@
         <button @onclick="ToggleThemeAsync">Theme: @(_dark ? "Dark" : "Light")</button>
         <button @onclick="FitAsync">Fit content</button>
         <button @onclick="ScreenshotAsync">Screenshot</button>
+    </div>
+
+    <div class="group" data-testid="drawing-group">
+        <h3>Drawing tools <small>(interactive DrawingManager — Phase 2 test)</small></h3>
+        <button @onclick="ToggleDrawingAsync">@(_drawingOn ? "Disable" : "Enable") drawing</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.TrendLine)">Trend line</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.HorizontalLine)">Horizontal</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.Rectangle)">Rectangle</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.FibRetracement)">Fib</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.TextAnnotation)">Text</button>
+        <button @onclick="() => PickToolAsync(DrawingTool.SchiffPitchfork)">Pitchfork</button>
+        <button @onclick="CursorAsync">Cursor</button>
+        <button @onclick="DeleteSelectedAsync">Delete selected</button>
+        <button @onclick="ClearDrawingsAsync">Clear all</button>
+        <button @onclick="SaveDrawingsAsync">Save</button>
+        <button @onclick="LoadSavedAsync">Load saved</button>
+        <button @onclick="LoadSamplesAsync">Load samples (data-driven)</button>
+        <div class="readout" data-testid="drawing-readout">
+            Drawings: <strong>@_drawingCount</strong> ·
+            Active tool: <strong>@(_activeTool?.ToString() ?? "cursor")</strong> ·
+            Saved: <strong>@(_saved?.Count ?? 0)</strong>
+        </div>
+        <div class="readout" data-testid="drawing-event">Last drawing event: @_lastDrawingEvent</div>
     </div>
 </section>
 
@@ -287,6 +311,116 @@
         var bytes = await _chart.TakeScreenshotAsync();
         _screenshot = bytes.Length == 0 ? null : $"data:image/png;base64,{Convert.ToBase64String(bytes)}";
         _lastAction = $"Captured screenshot ({bytes.Length} bytes)";
+    }
+
+    private bool _drawingOn;
+    private DrawingTool? _activeTool;
+    private int _drawingCount;
+    private string _lastDrawingEvent = "—";
+    private IReadOnlyList<Drawing>? _saved;
+
+    private async Task ToggleDrawingAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        _drawingOn = !_drawingOn;
+        if (_drawingOn)
+        {
+            await _chart.EnableDrawingAsync(_candles);
+        }
+        else
+        {
+            await _chart.DisableDrawingAsync();
+            _activeTool = null;
+        }
+        _lastAction = _drawingOn ? "Drawing enabled" : "Drawing disabled";
+    }
+
+    private async Task EnsureDrawingEnabledAsync()
+    {
+        if (_chart is null || _candles is null || _drawingOn) return;
+        _drawingOn = true;
+        await _chart.EnableDrawingAsync(_candles);
+    }
+
+    private async Task PickToolAsync(DrawingTool tool)
+    {
+        if (_chart is null) return;
+        await EnsureDrawingEnabledAsync();
+        _activeTool = tool;
+        await _chart.SetActiveToolAsync(tool);
+        _lastAction = $"Active tool: {tool}";
+    }
+
+    private async Task CursorAsync()
+    {
+        if (_chart is null) return;
+        _activeTool = null;
+        await _chart.ClearActiveToolAsync();
+        _lastAction = "Cursor (no active tool)";
+    }
+
+    private async Task DeleteSelectedAsync()
+    {
+        if (_chart is null) return;
+        await _chart.DeleteSelectedDrawingAsync();
+        _lastAction = "Deleted selected drawing";
+    }
+
+    private async Task ClearDrawingsAsync()
+    {
+        if (_chart is null) return;
+        await _chart.ClearDrawingsAsync();
+        _drawingCount = 0;
+        _lastAction = "Cleared all drawings";
+    }
+
+    private async Task SaveDrawingsAsync()
+    {
+        if (_chart is null) return;
+        _saved = await _chart.GetDrawingsAsync();
+        _lastAction = $"Saved {_saved.Count} drawings";
+    }
+
+    private async Task LoadSavedAsync()
+    {
+        if (_chart is null || _saved is null) return;
+        await EnsureDrawingEnabledAsync();
+        await _chart.LoadDrawingsAsync(_saved);
+        _drawingCount = _saved.Count;
+        _lastAction = $"Loaded {_saved.Count} saved drawings";
+    }
+
+    private async Task LoadSamplesAsync()
+    {
+        if (_chart is null) return;
+        await EnsureDrawingEnabledAsync();
+        var samples = new List<Drawing>
+        {
+            new(DrawingTool.TrendLine,
+                [new(_bars[30].Time, _bars[30].Low), new(_bars[70].Time, _bars[70].High)],
+                new DrawingStyle(LineColor: "#22c55e", LineWidth: 2)),
+            new(DrawingTool.Rectangle,
+                [new(_bars[90].Time, _bars.Skip(90).Take(30).Max(b => b.High)),
+                 new(_bars[120].Time, _bars.Skip(90).Take(30).Min(b => b.Low))],
+                new DrawingStyle(LineColor: "#f59e0b", FillColor: "rgba(245,158,11,0.15)")),
+            new(DrawingTool.HorizontalLine,
+                [new(_bars[0].Time, Math.Round(_bars.Average(b => b.Close), 2))],
+                new DrawingStyle(LineColor: "#f97316", LineWidth: 2)),
+        };
+        await _chart.LoadDrawingsAsync(samples);
+        _drawingCount = samples.Count;
+        _lastAction = $"Loaded {samples.Count} sample drawings (data-driven)";
+    }
+
+    private Task OnDrawingChanged(DrawingChangedEvent e)
+    {
+        var detail = e.Drawing is null ? "" : $" {e.Drawing.Tool} ({e.Drawing.Anchors.Count} anchors)";
+        _lastDrawingEvent = $"{e.EventType}{detail}";
+        if (e.EventType == DrawingEventTypes.Added) _drawingCount++;
+        else if (e.EventType == DrawingEventTypes.Removed) _drawingCount = Math.Max(0, _drawingCount - 1);
+        else if (e.EventType == DrawingEventTypes.Cleared) _drawingCount = 0;
+        StateHasChanged();
+        return Task.CompletedTask;
     }
 
     private Task OnCrosshair(CrosshairMoveEvent e)

@@ -7822,7 +7822,17 @@ function takeScreenshot(guid) {
   const canvas = handle.api.takeScreenshot();
   return canvas ? canvas.toDataURL("image/png") : null;
 }
+const disposeCallbacks = [];
+function _onDispose(cb) {
+  disposeCallbacks.push(cb);
+}
 function disposeChart(guid) {
+  for (const cb of disposeCallbacks) {
+    try {
+      cb(guid);
+    } catch (_2) {
+    }
+  }
   const subs = subscriptions.get(guid);
   if (subs) {
     for (const unsub of subs.values()) {
@@ -7894,23 +7904,13759 @@ function _getSeries(guid, seriesId) {
   const map = series.get(guid);
   return map ? map.get(seriesId) : null;
 }
+class DrawingManager {
+  constructor() {
+    __publicField(this, "_drawings", /* @__PURE__ */ new Map());
+    __publicField(this, "_selectedId", null);
+    __publicField(this, "_chart", null);
+    __publicField(this, "_series", null);
+    __publicField(this, "_container", null);
+    __publicField(this, "_listeners", /* @__PURE__ */ new Map());
+    __publicField(this, "_isAttached", false);
+    // Interaction state
+    __publicField(this, "_activeTool", null);
+    __publicField(this, "_isDragging", false);
+    __publicField(this, "_dragAnchorIndex", null);
+    this.handleMouseDown = this.handleMouseDown.bind(this);
+    this.handleMouseMove = this.handleMouseMove.bind(this);
+    this.handleMouseUp = this.handleMouseUp.bind(this);
+    this.handleClick = this.handleClick.bind(this);
+  }
+  // ============ Lifecycle ============
+  /**
+   * Attach manager to a chart and series
+   */
+  attach(chart, series2, container) {
+    if (this._isAttached) {
+      this.detach();
+    }
+    this._chart = chart;
+    this._series = series2;
+    this._container = container;
+    this._isAttached = true;
+    for (const drawing of this._drawings.values()) {
+      drawing.attach(series2, chart, this._container ?? void 0);
+    }
+    chart.subscribeClick(this.handleClick);
+    container.addEventListener("mousedown", this.handleMouseDown);
+    container.addEventListener("mousemove", this.handleMouseMove);
+    container.addEventListener("mouseup", this.handleMouseUp);
+  }
+  /**
+   * Detach manager from chart
+   */
+  detach() {
+    if (!this._isAttached) return;
+    for (const drawing of this._drawings.values()) {
+      drawing.detach();
+    }
+    if (this._chart) {
+      this._chart.unsubscribeClick(this.handleClick);
+    }
+    if (this._container) {
+      this._container.removeEventListener("mousedown", this.handleMouseDown);
+      this._container.removeEventListener("mousemove", this.handleMouseMove);
+      this._container.removeEventListener("mouseup", this.handleMouseUp);
+    }
+    this._chart = null;
+    this._series = null;
+    this._container = null;
+    this._isAttached = false;
+  }
+  /**
+   * Check if manager is attached
+   */
+  isAttached() {
+    return this._isAttached;
+  }
+  // ============ Drawing Management ============
+  /**
+   * Add a drawing to the manager
+   */
+  addDrawing(drawing) {
+    if (this._drawings.has(drawing.id)) {
+      console.warn(`Drawing with id ${drawing.id} already exists`);
+      return;
+    }
+    this._drawings.set(drawing.id, drawing);
+    if (this._isAttached && this._series && this._chart) {
+      drawing.attach(this._series, this._chart, this._container ?? void 0);
+    }
+    this.emit("drawing:added", { drawingId: drawing.id, drawing });
+  }
+  /**
+   * Remove a drawing by id
+   */
+  removeDrawing(id) {
+    const drawing = this._drawings.get(id);
+    if (!drawing) return;
+    if (this._selectedId === id) {
+      this.deselectAll();
+    }
+    drawing.detach();
+    this._drawings.delete(id);
+    this.emit("drawing:removed", { drawingId: id });
+  }
+  /**
+   * Get a drawing by id
+   */
+  getDrawing(id) {
+    return this._drawings.get(id);
+  }
+  /**
+   * Get all drawings
+   */
+  getAllDrawings() {
+    return Array.from(this._drawings.values());
+  }
+  /**
+   * Clear all drawings
+   */
+  clearAll() {
+    for (const drawing of this._drawings.values()) {
+      drawing.detach();
+    }
+    this._drawings.clear();
+    this._selectedId = null;
+    this.emit("drawing:cleared", {});
+  }
+  // ============ Selection ============
+  /**
+   * Select a drawing by id
+   */
+  selectDrawing(id) {
+    const drawing = this._drawings.get(id);
+    if (!drawing) return;
+    if (this._selectedId && this._selectedId !== id) {
+      const current = this._drawings.get(this._selectedId);
+      if (current) {
+        current.setState("normal");
+      }
+    }
+    drawing.setState("selected");
+    this._selectedId = id;
+    this.emit("drawing:selected", { drawingId: id, drawing });
+  }
+  /**
+   * Deselect all drawings
+   */
+  deselectAll() {
+    if (this._selectedId) {
+      const drawing = this._drawings.get(this._selectedId);
+      if (drawing) {
+        drawing.setState("normal");
+      }
+      const id = this._selectedId;
+      this._selectedId = null;
+      this.emit("drawing:deselected", { drawingId: id });
+    }
+  }
+  /**
+   * Get selected drawing
+   */
+  getSelectedDrawing() {
+    if (!this._selectedId) return null;
+    return this._drawings.get(this._selectedId) || null;
+  }
+  // ============ Tool Management ============
+  /**
+   * Set the active drawing tool
+   */
+  setActiveTool(toolType) {
+    this._activeTool = toolType;
+    this.emit("tool:changed", { toolType: toolType || void 0 });
+  }
+  /**
+   * Get the active drawing tool
+   */
+  getActiveTool() {
+    return this._activeTool;
+  }
+  // ============ Hit Testing ============
+  /**
+   * Find drawing at point
+   */
+  hitTest(point) {
+    const viewport = this.getViewport();
+    if (!viewport) return null;
+    const drawings = Array.from(this._drawings.values()).reverse();
+    for (const drawing of drawings) {
+      if (!drawing.options.visible) continue;
+      if (drawing.testHit(point, viewport)) {
+        return drawing;
+      }
+    }
+    return null;
+  }
+  /**
+   * Find anchor at point for selected drawing
+   */
+  hitTestAnchor(point) {
+    if (!this._selectedId) return null;
+    const drawing = this._drawings.get(this._selectedId);
+    if (!drawing) return null;
+    const viewport = this.getViewport();
+    if (!viewport) return null;
+    return drawing.hitTestAnchor(point, viewport);
+  }
+  // ============ Event Handling ============
+  handleClick(params) {
+    if (!params.point) return;
+    const point = { x: params.point.x, y: params.point.y };
+    if (!this._activeTool) {
+      const hitDrawing = this.hitTest(point);
+      if (hitDrawing) {
+        this.selectDrawing(hitDrawing.id);
+      } else {
+        this.deselectAll();
+      }
+    }
+  }
+  handleMouseDown(event) {
+    const point = this.getPointFromEvent(event);
+    if (!point) return;
+    if (this._selectedId) {
+      const anchorIndex = this.hitTestAnchor(point);
+      if (anchorIndex !== null) {
+        const drawing = this._drawings.get(this._selectedId);
+        if (drawing && !drawing.options.locked) {
+          this._isDragging = true;
+          this._dragAnchorIndex = anchorIndex;
+          drawing.setState("editing");
+          return;
+        }
+      }
+    }
+  }
+  handleMouseMove(event) {
+    if (!this._isDragging || this._dragAnchorIndex === null) return;
+    if (!this._selectedId) return;
+    const drawing = this._drawings.get(this._selectedId);
+    if (!drawing) return;
+    const point = this.getPointFromEvent(event);
+    if (!point) return;
+    const viewport = this.getViewport();
+    if (!viewport) return;
+    const time = viewport.timeScale.coordinateToTime(point.x);
+    const price = viewport.priceScale.coordinateToPrice(point.y);
+    if (time !== null && price !== null) {
+      drawing.updateAnchor(this._dragAnchorIndex, { time, price });
+      this.emit("drawing:updated", { drawingId: drawing.id, drawing });
+    }
+  }
+  handleMouseUp(_event) {
+    if (this._isDragging && this._selectedId) {
+      const drawing = this._drawings.get(this._selectedId);
+      if (drawing) {
+        drawing.setState("selected");
+      }
+    }
+    this._isDragging = false;
+    this._dragAnchorIndex = null;
+  }
+  getPointFromEvent(event) {
+    if (!this._container) return null;
+    const rect = this._container.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top
+    };
+  }
+  // ============ Viewport ============
+  getViewport() {
+    var _a2;
+    if (!this._chart || !this._series) return null;
+    const timeScale = this._chart.timeScale();
+    const height = ((_a2 = this._container) == null ? void 0 : _a2.clientHeight) ?? 400;
+    return {
+      width: timeScale.width(),
+      height,
+      timeScale: {
+        coordinateToTime: (x2) => timeScale.coordinateToTime(x2),
+        timeToCoordinate: (time) => timeScale.timeToCoordinate(time),
+        logicalToCoordinate: (logical) => timeScale.logicalToCoordinate(logical)
+      },
+      priceScale: {
+        coordinateToPrice: (y2) => this._series.coordinateToPrice(y2),
+        priceToCoordinate: (price) => this._series.priceToCoordinate(price)
+      }
+    };
+  }
+  // ============ Serialization ============
+  /**
+   * Export all drawings as JSON
+   */
+  exportDrawings() {
+    return this.getAllDrawings().map((d2) => d2.toJSON());
+  }
+  /**
+   * Import drawings from JSON (requires a factory function)
+   */
+  importDrawings(data, factory) {
+    for (const item of data) {
+      const drawing = factory(item.type, item);
+      if (drawing) {
+        this.addDrawing(drawing);
+      }
+    }
+  }
+  // ============ Events ============
+  /**
+   * Subscribe to an event
+   */
+  on(event, callback) {
+    if (!this._listeners.has(event)) {
+      this._listeners.set(event, /* @__PURE__ */ new Set());
+    }
+    this._listeners.get(event).add(callback);
+    return () => {
+      var _a2;
+      (_a2 = this._listeners.get(event)) == null ? void 0 : _a2.delete(callback);
+    };
+  }
+  /**
+   * Emit an event
+   */
+  emit(type, data) {
+    const event = { type, ...data };
+    const listeners = this._listeners.get(type);
+    if (listeners) {
+      for (const callback of listeners) {
+        callback(event);
+      }
+    }
+  }
+}
+const DEFAULT_DRAWING_STYLE = {
+  lineColor: "#2962FF",
+  lineWidth: 2,
+  lineDash: [],
+  fillColor: "rgba(41, 98, 255, 0.1)",
+  fillOpacity: 0.1,
+  showLabels: true,
+  labelFont: "12px sans-serif",
+  labelColor: "#2962FF"
+};
+class Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    __publicField(this, "id");
+    __publicField(this, "_anchors", []);
+    __publicField(this, "_style");
+    __publicField(this, "_options");
+    __publicField(this, "_state", "normal");
+    __publicField(this, "_series", null);
+    __publicField(this, "_chart", null);
+    __publicField(this, "_container", null);
+    __publicField(this, "_requestUpdateFn", null);
+    this.id = id;
+    this._anchors = [...anchors];
+    this._style = { ...DEFAULT_DRAWING_STYLE, ...style };
+    this._options = {
+      visible: true,
+      locked: false,
+      zIndex: 0,
+      extendLeft: false,
+      extendRight: false,
+      ...options
+    };
+  }
+  // ============ Getters/Setters ============
+  get anchors() {
+    return this._anchors;
+  }
+  get style() {
+    return this._style;
+  }
+  get options() {
+    return this._options;
+  }
+  get state() {
+    return this._state;
+  }
+  set anchors(value) {
+    this._anchors = [...value];
+    this.requestUpdate();
+  }
+  set style(value) {
+    this._style = { ...value };
+    this.requestUpdate();
+  }
+  set options(value) {
+    this._options = { ...value };
+    this.requestUpdate();
+  }
+  set state(value) {
+    this._state = value;
+    this.requestUpdate();
+  }
+  // ============ Lifecycle ============
+  attach(series2, chart, container) {
+    if (this._series) {
+      this.detach();
+    }
+    this._series = series2;
+    this._chart = chart;
+    this._container = container ?? null;
+    series2.attachPrimitive(this);
+  }
+  detach() {
+    if (this._series) {
+      this._series.detachPrimitive(this);
+      this._series = null;
+      this._chart = null;
+      this._container = null;
+      this._requestUpdateFn = null;
+    }
+  }
+  isAttached() {
+    return this._series !== null;
+  }
+  // ============ ISeriesPrimitive Implementation ============
+  requestUpdate() {
+    if (this._requestUpdateFn) {
+      this._requestUpdateFn();
+    }
+  }
+  attached(params) {
+    this._chart = params.chart;
+    this._series = params.series;
+    this._requestUpdateFn = params.requestUpdate;
+  }
+  detached() {
+    this._chart = null;
+    this._series = null;
+    this._container = null;
+    this._requestUpdateFn = null;
+  }
+  /**
+   * Optional: Provide hit testing for the primitive (lightweight-charts interface)
+   */
+  hitTest(x2, y2) {
+    const viewport = this.getViewport();
+    if (!viewport) return null;
+    const point = { x: x2, y: y2 };
+    const hit = this.testHit(point, viewport);
+    if (hit) {
+      return {
+        cursorStyle: this._options.locked ? "default" : "pointer",
+        externalId: this.id,
+        zOrder: "normal"
+      };
+    }
+    return null;
+  }
+  /**
+   * Optional: Provide autoscale info
+   */
+  autoscaleInfo() {
+    if (this._anchors.length === 0) return null;
+    const prices = this._anchors.map((a2) => a2.price);
+    return {
+      priceRange: {
+        minValue: Math.min(...prices),
+        maxValue: Math.max(...prices)
+      }
+    };
+  }
+  // ============ State Management ============
+  setAnchors(anchors) {
+    this._anchors = [...anchors];
+    this.requestUpdate();
+  }
+  updateAnchor(index, anchor) {
+    if (index >= 0 && index < this._anchors.length) {
+      this._anchors[index] = { ...anchor };
+      this.requestUpdate();
+    }
+  }
+  updateStyle(style) {
+    this._style = { ...this._style, ...style };
+    this.requestUpdate();
+  }
+  updateOptions(options) {
+    this._options = { ...this._options, ...options };
+    this.requestUpdate();
+  }
+  setState(state) {
+    this._state = state;
+    this.requestUpdate();
+  }
+  /**
+   * Test if point hits an anchor control point
+   */
+  hitTestAnchor(point, viewport) {
+    const controlPoints = this.getControlPoints(viewport);
+    const threshold = 8;
+    for (const cp of controlPoints) {
+      const dx = point.x - cp.x;
+      const dy = point.y - cp.y;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      if (distance <= threshold) {
+        return cp.index;
+      }
+    }
+    return null;
+  }
+  /**
+   * Get control points for anchor manipulation
+   */
+  getControlPoints(viewport) {
+    const points = [];
+    for (let i = 0; i < this._anchors.length; i++) {
+      const anchor = this._anchors[i];
+      const pixel = this.anchorToPixel(anchor, viewport);
+      if (pixel) {
+        points.push({
+          index: i,
+          x: pixel.x,
+          y: pixel.y,
+          radius: 6
+        });
+      }
+    }
+    return points;
+  }
+  // ============ Coordinate Conversion ============
+  anchorToPixel(anchor, viewport) {
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return null;
+    return { x: x2, y: y2 };
+  }
+  pixelToAnchor(point, viewport) {
+    const time = viewport.timeScale.coordinateToTime(point.x);
+    const price = viewport.priceScale.coordinateToPrice(point.y);
+    if (time === null || price === null) return null;
+    return { time, price };
+  }
+  getViewport() {
+    var _a2;
+    if (!this._chart || !this._series) return null;
+    const timeScale = this._chart.timeScale();
+    const height = ((_a2 = this._container) == null ? void 0 : _a2.clientHeight) ?? 400;
+    return {
+      width: timeScale.width(),
+      height,
+      timeScale: {
+        coordinateToTime: (x2) => timeScale.coordinateToTime(x2),
+        timeToCoordinate: (time) => timeScale.timeToCoordinate(time),
+        logicalToCoordinate: (logical) => timeScale.logicalToCoordinate(logical)
+      },
+      priceScale: {
+        coordinateToPrice: (y2) => this._series.coordinateToPrice(y2),
+        priceToCoordinate: (price) => this._series.priceToCoordinate(price)
+      }
+    };
+  }
+  // ============ Serialization ============
+  toJSON() {
+    return {
+      id: this.id,
+      type: this.type,
+      anchors: [...this._anchors],
+      style: { ...this._style },
+      options: { ...this._options }
+    };
+  }
+  fromJSON(data) {
+    this._anchors = [...data.anchors];
+    this._style = { ...DEFAULT_DRAWING_STYLE, ...data.style };
+    this._options = { ...this._options, ...data.options };
+    this.requestUpdate();
+  }
+}
+function distanceToLineSegment(point, lineStart, lineEnd) {
+  const dx = lineEnd.x - lineStart.x;
+  const dy = lineEnd.y - lineStart.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) {
+    const ex = point.x - lineStart.x;
+    const ey = point.y - lineStart.y;
+    return Math.sqrt(ex * ex + ey * ey);
+  }
+  let t = ((point.x - lineStart.x) * dx + (point.y - lineStart.y) * dy) / lengthSquared;
+  t = Math.max(0, Math.min(1, t));
+  const projectionX = lineStart.x + t * dx;
+  const projectionY = lineStart.y + t * dy;
+  const px = point.x - projectionX;
+  const py = point.y - projectionY;
+  return Math.sqrt(px * px + py * py);
+}
+function distanceToLine(point, lineStart, lineEnd) {
+  const dx = lineEnd.x - lineStart.x;
+  const dy = lineEnd.y - lineStart.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) {
+    const ex = point.x - lineStart.x;
+    const ey = point.y - lineStart.y;
+    return Math.sqrt(ex * ex + ey * ey);
+  }
+  const numerator = Math.abs(
+    dy * point.x - dx * point.y + lineEnd.x * lineStart.y - lineEnd.y * lineStart.x
+  );
+  const denominator = Math.sqrt(lengthSquared);
+  return numerator / denominator;
+}
+function distanceBetweenPoints(p1, p2) {
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+function extendLineToViewport(start, end, viewportWidth, viewportHeight, extendLeft, extendRight) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  let newStart = { ...start };
+  let newEnd = { ...end };
+  if (dx === 0) {
+    if (extendLeft) newStart = { x: start.x, y: 0 };
+    if (extendRight) newEnd = { x: end.x, y: viewportHeight };
+    return { start: newStart, end: newEnd };
+  }
+  const slope = dy / dx;
+  const intercept = start.y - slope * start.x;
+  if (extendLeft) {
+    const yAtX0 = intercept;
+    if (yAtX0 >= 0 && yAtX0 <= viewportHeight) {
+      newStart = { x: 0, y: yAtX0 };
+    } else if (yAtX0 < 0) {
+      newStart = { x: -intercept / slope, y: 0 };
+    } else {
+      newStart = { x: (viewportHeight - intercept) / slope, y: viewportHeight };
+    }
+  }
+  if (extendRight) {
+    const yAtXMax = slope * viewportWidth + intercept;
+    if (yAtXMax >= 0 && yAtXMax <= viewportHeight) {
+      newEnd = { x: viewportWidth, y: yAtXMax };
+    } else if (yAtXMax < 0) {
+      newEnd = { x: -intercept / slope, y: 0 };
+    } else {
+      newEnd = { x: (viewportHeight - intercept) / slope, y: viewportHeight };
+    }
+  }
+  return { start: newStart, end: newEnd };
+}
+function getLineAngle(start, end) {
+  return Math.atan2(end.y - start.y, end.x - start.x);
+}
+function getLineAngleDegrees(start, end) {
+  return getLineAngle(start, end) * (180 / Math.PI);
+}
+function midpoint(p1, p2) {
+  return {
+    x: (p1.x + p2.x) / 2,
+    y: (p1.y + p2.y) / 2
+  };
+}
+function applyStyle(ctx, style, pixelRatio = 1) {
+  ctx.strokeStyle = style.lineColor;
+  ctx.lineWidth = style.lineWidth * pixelRatio;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  if (style.lineDash && style.lineDash.length > 0) {
+    ctx.setLineDash(style.lineDash.map((d2) => d2 * pixelRatio));
+  } else {
+    ctx.setLineDash([]);
+  }
+  if (style.fillColor) {
+    ctx.fillStyle = style.fillColor;
+  }
+}
+function drawLine(ctx, start, end, pixelRatio = 1) {
+  ctx.beginPath();
+  ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+  ctx.lineTo(end.x * pixelRatio, end.y * pixelRatio);
+  ctx.stroke();
+}
+function drawDashedLine(ctx, start, end, dashPattern = [5, 5], pixelRatio = 1) {
+  ctx.save();
+  ctx.setLineDash(dashPattern.map((d2) => d2 * pixelRatio));
+  drawLine(ctx, start, end, pixelRatio);
+  ctx.restore();
+}
+function drawControlPoint(ctx, point, isActive = false, pixelRatio = 1, lineColor = "#2962FF") {
+  const x2 = point.x * pixelRatio;
+  const y2 = point.y * pixelRatio;
+  const radius = 4 * pixelRatio;
+  const ringWidth = 1.5 * pixelRatio;
+  ctx.beginPath();
+  ctx.arc(x2, y2, radius, 0, Math.PI * 2);
+  ctx.fillStyle = "#131722";
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x2, y2, radius - ringWidth / 2, 0, Math.PI * 2);
+  ctx.strokeStyle = isActive ? "#ffffff" : lineColor;
+  ctx.lineWidth = ringWidth;
+  ctx.stroke();
+}
+function drawControlPoints(ctx, points, activeIndex = null, pixelRatio = 1, lineColor = "#2962FF") {
+  for (const point of points) {
+    drawControlPoint(ctx, point, point.index === activeIndex, pixelRatio, lineColor);
+  }
+}
+function drawFilledArrowHead(ctx, from, to, size2 = 10, pixelRatio = 1) {
+  const angle = Math.atan2(to.y - from.y, to.x - from.x);
+  const arrowSize = size2 * pixelRatio;
+  const x2 = to.x * pixelRatio;
+  const y2 = to.y * pixelRatio;
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(
+    x2 - arrowSize * Math.cos(angle - Math.PI / 6),
+    y2 - arrowSize * Math.sin(angle - Math.PI / 6)
+  );
+  ctx.lineTo(
+    x2 - arrowSize * Math.cos(angle + Math.PI / 6),
+    y2 - arrowSize * Math.sin(angle + Math.PI / 6)
+  );
+  ctx.closePath();
+  ctx.fill();
+}
+function drawCircle(ctx, center, radius, fill = false, pixelRatio = 1) {
+  ctx.beginPath();
+  ctx.arc(
+    center.x * pixelRatio,
+    center.y * pixelRatio,
+    radius * pixelRatio,
+    0,
+    Math.PI * 2
+  );
+  if (fill) {
+    ctx.fill();
+  }
+  ctx.stroke();
+}
+function drawRect(ctx, topLeft, width, height, fill = false, pixelRatio = 1) {
+  const x2 = topLeft.x * pixelRatio;
+  const y2 = topLeft.y * pixelRatio;
+  const w2 = width * pixelRatio;
+  const h2 = height * pixelRatio;
+  if (fill) {
+    ctx.fillRect(x2, y2, w2, h2);
+  }
+  ctx.strokeRect(x2, y2, w2, h2);
+}
+function drawText(ctx, text, position, font = "12px sans-serif", color = "#000000", align = "left", baseline = "middle", pixelRatio = 1) {
+  ctx.save();
+  ctx.font = font;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.textBaseline = baseline;
+  ctx.fillText(text, position.x * pixelRatio, position.y * pixelRatio);
+  ctx.restore();
+}
+function drawLabel(ctx, text, position, style = {}, pixelRatio = 1) {
+  var _a2;
+  const {
+    font = "12px sans-serif",
+    textColor = "#ffffff",
+    backgroundColor = "rgba(0, 0, 0, 0.7)",
+    padding = 4,
+    borderRadius = 3
+  } = style;
+  ctx.save();
+  ctx.font = font;
+  const metrics = ctx.measureText(text);
+  const textWidth = metrics.width;
+  const textHeight = parseInt(((_a2 = font.match(/(\d+)px/)) == null ? void 0 : _a2[1]) ?? "12");
+  const x2 = position.x * pixelRatio;
+  const y2 = position.y * pixelRatio;
+  const pad = padding * pixelRatio;
+  const radius = borderRadius * pixelRatio;
+  ctx.fillStyle = backgroundColor;
+  ctx.beginPath();
+  ctx.roundRect(
+    x2 - pad,
+    y2 - textHeight / 2 - pad,
+    textWidth + pad * 2,
+    textHeight + pad * 2,
+    radius
+  );
+  ctx.fill();
+  ctx.fillStyle = textColor;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x2, y2);
+  ctx.restore();
+}
+function formatPrice(price, precision) {
+  if (precision !== void 0) return price.toFixed(precision);
+  const abs = Math.abs(price);
+  if (abs === 0 || abs >= 1) return price.toFixed(2);
+  if (abs >= 0.01) return price.toFixed(4);
+  if (abs >= 1e-4) return price.toFixed(6);
+  return price.toFixed(8);
+}
+class DrawingPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new DrawingPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class DrawingPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    const geometries = this._drawing.computeGeometry(viewport);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    for (const geometry of geometries) {
+      this.renderGeometry(ctx, geometry, viewport, pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing" || state === "hovered") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio, this._drawing.style.lineColor);
+    }
+  }
+  renderGeometry(ctx, geometry, viewport, pixelRatio) {
+    switch (geometry.type) {
+      case "line":
+        this.renderLine(ctx, geometry, viewport, pixelRatio);
+        break;
+      case "arc":
+        this.renderArc(ctx, geometry, pixelRatio);
+        break;
+      case "rectangle":
+        this.renderRectangle(ctx, geometry, pixelRatio);
+        break;
+      case "polygon":
+        this.renderPolygon(ctx, geometry, pixelRatio);
+        break;
+      case "text":
+        this.renderText(ctx, geometry, pixelRatio);
+        break;
+    }
+  }
+  renderLine(ctx, line, viewport, pixelRatio) {
+    let start = line.start;
+    let end = line.end;
+    if (line.extendLeft || line.extendRight) {
+      const extended = extendLineToViewport(
+        start,
+        end,
+        viewport.width,
+        viewport.height,
+        line.extendLeft ?? false,
+        line.extendRight ?? false
+      );
+      start = extended.start;
+      end = extended.end;
+    }
+    drawLine(ctx, start, end, pixelRatio);
+  }
+  renderArc(ctx, arc, pixelRatio) {
+    ctx.beginPath();
+    ctx.arc(
+      arc.center.x * pixelRatio,
+      arc.center.y * pixelRatio,
+      arc.radius * pixelRatio,
+      arc.startAngle,
+      arc.endAngle,
+      arc.counterClockwise
+    );
+    ctx.stroke();
+  }
+  renderRectangle(ctx, rect, pixelRatio) {
+    const x2 = rect.topLeft.x * pixelRatio;
+    const y2 = rect.topLeft.y * pixelRatio;
+    const w2 = rect.width * pixelRatio;
+    const h2 = rect.height * pixelRatio;
+    if (rect.rotation) {
+      ctx.save();
+      ctx.translate(x2 + w2 / 2, y2 + h2 / 2);
+      ctx.rotate(rect.rotation);
+      ctx.strokeRect(-w2 / 2, -h2 / 2, w2, h2);
+      ctx.restore();
+    } else {
+      ctx.strokeRect(x2, y2, w2, h2);
+    }
+  }
+  renderPolygon(ctx, polygon, pixelRatio) {
+    if (polygon.points.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(polygon.points[0].x * pixelRatio, polygon.points[0].y * pixelRatio);
+    for (let i = 1; i < polygon.points.length; i++) {
+      ctx.lineTo(polygon.points[i].x * pixelRatio, polygon.points[i].y * pixelRatio);
+    }
+    if (polygon.closed) {
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.stroke();
+  }
+  renderText(ctx, text, pixelRatio) {
+    ctx.save();
+    if (text.font) ctx.font = text.font;
+    if (text.color) ctx.fillStyle = text.color;
+    if (text.align) ctx.textAlign = text.align;
+    if (text.baseline) ctx.textBaseline = text.baseline;
+    const x2 = text.position.x * pixelRatio;
+    const y2 = text.position.y * pixelRatio;
+    if (text.rotation) {
+      ctx.translate(x2, y2);
+      ctx.rotate(text.rotation);
+      ctx.fillText(text.text, 0, 0);
+    } else {
+      ctx.fillText(text.text, x2, y2);
+    }
+    ctx.restore();
+  }
+}
+const _BaseLine = class _BaseLine extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    super(id, anchors, style, options);
+  }
+  // ============ Validation ============
+  isValid() {
+    return this._anchors.length >= _BaseLine.REQUIRED_ANCHORS;
+  }
+  // ============ Pane Views ============
+  paneViews() {
+    return [new DrawingPaneView(this)];
+  }
+  // ============ Geometry ============
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end,
+      extendLeft: this._options.extendLeft,
+      extendRight: this._options.extendRight
+    };
+    return [lineGeometry];
+  }
+  // ============ Hit Testing ============
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return false;
+    const isExtended = this._options.extendLeft || this._options.extendRight;
+    let distance;
+    if (isExtended) {
+      distance = distanceToLine(point, start, end);
+    } else {
+      distance = distanceToLineSegment(point, start, end);
+    }
+    return distance <= _BaseLine.HIT_THRESHOLD;
+  }
+  // ============ Utility Methods ============
+  /**
+   * Convert a Time value to epoch seconds.
+   * Handles numeric timestamps, "YYYY-MM-DD" strings, and BusinessDay objects.
+   */
+  static timeToSeconds(time) {
+    if (typeof time === "number") return time;
+    if (typeof time === "string") return new Date(time).getTime() / 1e3;
+    if (typeof time === "object" && time !== null && "year" in time) {
+      return new Date(time.year, time.month - 1, time.day).getTime() / 1e3;
+    }
+    return NaN;
+  }
+  /**
+   * Get the angle of the line in degrees
+   */
+  getAngle() {
+    if (!this.isValid()) return 0;
+    const dx = this._anchors[1].price - this._anchors[0].price;
+    const dt2 = _BaseLine.timeToSeconds(this._anchors[1].time) - _BaseLine.timeToSeconds(this._anchors[0].time);
+    return Math.atan2(dx, dt2) * (180 / Math.PI);
+  }
+  /**
+   * Get the price change between anchors
+   */
+  getPriceChange() {
+    if (!this.isValid()) return { absolute: 0, percentage: 0 };
+    const startPrice = this._anchors[0].price;
+    const endPrice = this._anchors[1].price;
+    const absolute = endPrice - startPrice;
+    const percentage = startPrice !== 0 ? absolute / startPrice * 100 : 0;
+    return { absolute, percentage };
+  }
+  /**
+   * Get the time span between anchors in bars (calendar days)
+   */
+  getTimeSpan() {
+    if (!this.isValid()) return 0;
+    const t0 = _BaseLine.timeToSeconds(this._anchors[0].time);
+    const t1 = _BaseLine.timeToSeconds(this._anchors[1].time);
+    return Math.round(Math.abs(t1 - t0) / 86400);
+  }
+};
+__publicField(_BaseLine, "HIT_THRESHOLD", 5);
+// pixels
+__publicField(_BaseLine, "REQUIRED_ANCHORS", 2);
+let BaseLine = _BaseLine;
+class TrendLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TrendLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TrendLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    this.renderLine(ctx, start, end, viewport, pixelRatio);
+    this.renderLabels(ctx, start, end, pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing" || state === "hovered") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio, this._drawing.style.lineColor);
+    }
+  }
+  renderLine(ctx, start, end, viewport, pixelRatio) {
+    let drawStart = start;
+    let drawEnd = end;
+    const options = this._drawing.options;
+    if (options.extendLeft || options.extendRight) {
+      const extended = extendLineToViewport(
+        start,
+        end,
+        viewport.width,
+        viewport.height,
+        options.extendLeft ?? false,
+        options.extendRight ?? false
+      );
+      drawStart = extended.start;
+      drawEnd = extended.end;
+    }
+    drawLine(ctx, drawStart, drawEnd, pixelRatio);
+  }
+  renderLabels(ctx, start, end, pixelRatio) {
+    const options = this._drawing.trendLineOptions;
+    if (!options.showAngle && !options.showPriceChange && !options.showPercentChange && !options.showBars) {
+      return;
+    }
+    const labelParts = [];
+    if (options.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      labelParts.push(`${angle.toFixed(1)}°`);
+    }
+    if (options.showPriceChange) {
+      const { absolute } = this._drawing.getPriceChange();
+      const sign = absolute >= 0 ? "+" : "";
+      labelParts.push(`${sign}${formatPrice(absolute)}`);
+    }
+    if (options.showPercentChange) {
+      const { percentage } = this._drawing.getPriceChange();
+      const sign = percentage >= 0 ? "+" : "";
+      labelParts.push(`${sign}${percentage.toFixed(2)}%`);
+    }
+    if (options.showBars) {
+      const bars = this._drawing.getTimeSpan();
+      labelParts.push(`${bars} bars`);
+    }
+    if (labelParts.length === 0) return;
+    const labelPosition = midpoint(start, end);
+    const offset = 20;
+    const goesUp = end.y < start.y;
+    const labelY = goesUp ? labelPosition.y - offset : labelPosition.y + offset;
+    const text = labelParts.join(" | ");
+    drawLabel(
+      ctx,
+      text,
+      { x: labelPosition.x, y: labelY },
+      {
+        font: this._drawing.style.labelFont || "12px sans-serif",
+        textColor: "#ffffff",
+        backgroundColor: this._drawing.style.lineColor + "CC",
+        padding: 4,
+        borderRadius: 3
+      },
+      pixelRatio
+    );
+  }
+}
+class TrendLine extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showAngle, showPriceChange, showPercentChange, showBars, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "trend-line");
+    __publicField(this, "_trendLineOptions");
+    this._trendLineOptions = {
+      ...this._options,
+      showAngle: showAngle ?? false,
+      showPriceChange: showPriceChange ?? false,
+      showPercentChange: showPercentChange ?? false,
+      showBars: showBars ?? false
+    };
+  }
+  // ============ Getters/Setters ============
+  get trendLineOptions() {
+    return this._trendLineOptions;
+  }
+  setTrendLineOptions(options) {
+    this._trendLineOptions = { ...this._trendLineOptions, ...options };
+    this.requestUpdate();
+  }
+  // ============ Pane Views ============
+  paneViews() {
+    return [new TrendLinePaneView(this)];
+  }
+  // ============ Geometry ============
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end,
+      extendLeft: this._options.extendLeft,
+      extendRight: this._options.extendRight
+    };
+    geometries.push(lineGeometry);
+    if (this._trendLineOptions.showAngle || this._trendLineOptions.showPriceChange || this._trendLineOptions.showPercentChange || this._trendLineOptions.showBars) {
+      const labelGeometries = this.computeLabelGeometry(start, end);
+      geometries.push(...labelGeometries);
+    }
+    return geometries;
+  }
+  computeLabelGeometry(start, end) {
+    const labels = [];
+    const labelPosition = midpoint(start, end);
+    const offset = 15;
+    const labelParts = [];
+    if (this._trendLineOptions.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      labelParts.push(`${angle.toFixed(1)}°`);
+    }
+    if (this._trendLineOptions.showPriceChange) {
+      const { absolute } = this.getPriceChange();
+      const sign = absolute >= 0 ? "+" : "";
+      labelParts.push(`${sign}${formatPrice(absolute)}`);
+    }
+    if (this._trendLineOptions.showPercentChange) {
+      const { percentage } = this.getPriceChange();
+      const sign = percentage >= 0 ? "+" : "";
+      labelParts.push(`${sign}${percentage.toFixed(2)}%`);
+    }
+    if (this._trendLineOptions.showBars) {
+      const bars = this.getTimeSpan();
+      labelParts.push(`${bars} bars`);
+    }
+    if (labelParts.length > 0) {
+      labels.push({
+        type: "text",
+        position: { x: labelPosition.x, y: labelPosition.y - offset },
+        text: labelParts.join(" | "),
+        font: this._style.labelFont,
+        color: this._style.labelColor,
+        align: "center",
+        baseline: "bottom"
+      });
+    }
+    return labels;
+  }
+  // ============ Clone ============
+  clone(newId) {
+    return new TrendLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._trendLineOptions }
+    );
+  }
+  // ============ Serialization ============
+  toJSON() {
+    const base = super.toJSON();
+    return {
+      ...base,
+      options: { ...this._trendLineOptions }
+    };
+  }
+  fromJSON(data) {
+    super.fromJSON(data);
+    if (data.options) {
+      this._trendLineOptions = { ...this._trendLineOptions, ...data.options };
+    }
+  }
+  // ============ Static Factory ============
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new TrendLine(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class HorizontalLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new HorizontalLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class HorizontalLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (y2 === null) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const start = { x: 0, y: y2 };
+    const end = { x: viewport.width, y: y2 };
+    drawLine(ctx, start, end, pixelRatio);
+    const options = this._drawing.horizontalLineOptions;
+    if (options.showPrice) {
+      const priceText = options.labelText || formatPrice(anchor.price);
+      drawLabel(
+        ctx,
+        priceText,
+        { x: viewport.width - 10, y: y2 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _HorizontalLine = class _HorizontalLine extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrice, showLabel, labelText, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "horizontal-line");
+    __publicField(this, "_horizontalLineOptions");
+    this._horizontalLineOptions = {
+      ...this._options,
+      showPrice: showPrice ?? true,
+      showLabel: showLabel ?? false,
+      labelText: labelText ?? ""
+    };
+  }
+  get horizontalLineOptions() {
+    return this._horizontalLineOptions;
+  }
+  setHorizontalLineOptions(options) {
+    this._horizontalLineOptions = { ...this._horizontalLineOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _HorizontalLine.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new HorizontalLinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const anchor = this._anchors[0];
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (y2 === null) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start: { x: 0, y: y2 },
+      end: { x: viewport.width, y: y2 }
+    };
+    geometries.push(lineGeometry);
+    if (this._horizontalLineOptions.showPrice) {
+      const priceText = formatPrice(anchor.price);
+      geometries.push({
+        type: "text",
+        position: { x: viewport.width - 5, y: y2 - 10 },
+        text: priceText,
+        align: "right",
+        baseline: "bottom",
+        color: this._style.labelColor,
+        font: this._style.labelFont
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const anchor = this._anchors[0];
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (y2 === null) return false;
+    return Math.abs(point.y - y2) <= _HorizontalLine.HIT_THRESHOLD;
+  }
+  clone(newId) {
+    return new _HorizontalLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._horizontalLineOptions }
+    );
+  }
+  static create(id, price, time, style, options) {
+    return new _HorizontalLine(id, [{ time, price }], style, options);
+  }
+};
+__publicField(_HorizontalLine, "REQUIRED_ANCHORS", 1);
+__publicField(_HorizontalLine, "HIT_THRESHOLD", 5);
+let HorizontalLine = _HorizontalLine;
+class VerticalLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new VerticalLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class VerticalLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    if (x2 === null) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const start = { x: x2, y: 0 };
+    const end = { x: x2, y: viewport.height };
+    drawLine(ctx, start, end, pixelRatio);
+    const options = this._drawing.verticalLineOptions;
+    if (options.showTime) {
+      const timeText = options.labelText || String(anchor.time);
+      drawLabel(
+        ctx,
+        timeText,
+        { x: x2, y: viewport.height - 10 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _VerticalLine = class _VerticalLine extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showTime, showLabel, labelText, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "vertical-line");
+    __publicField(this, "_verticalLineOptions");
+    this._verticalLineOptions = {
+      ...this._options,
+      showTime: showTime ?? true,
+      showLabel: showLabel ?? false,
+      labelText: labelText ?? ""
+    };
+  }
+  get verticalLineOptions() {
+    return this._verticalLineOptions;
+  }
+  setVerticalLineOptions(options) {
+    this._verticalLineOptions = { ...this._verticalLineOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _VerticalLine.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new VerticalLinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    if (x2 === null) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start: { x: x2, y: 0 },
+      end: { x: x2, y: viewport.height }
+    };
+    geometries.push(lineGeometry);
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    if (x2 === null) return false;
+    return Math.abs(point.x - x2) <= _VerticalLine.HIT_THRESHOLD;
+  }
+  clone(newId) {
+    return new _VerticalLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._verticalLineOptions }
+    );
+  }
+  static create(id, time, price, style, options) {
+    return new _VerticalLine(id, [{ time, price }], style, options);
+  }
+};
+__publicField(_VerticalLine, "REQUIRED_ANCHORS", 1);
+__publicField(_VerticalLine, "HIT_THRESHOLD", 5);
+let VerticalLine = _VerticalLine;
+class RayPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new RayPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class RayPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const extended = extendLineToViewport(
+      start,
+      end,
+      viewport.width,
+      viewport.height,
+      false,
+      true
+    );
+    drawLine(ctx, start, extended.end, pixelRatio);
+    if (this._drawing.rayOptions.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      const labelPos = midpoint(start, end);
+      drawLabel(
+        ctx,
+        `${angle.toFixed(1)}°`,
+        { x: labelPos.x, y: labelPos.y - 15 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+class Ray extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showAngle, ...baseOptions } = options;
+    super(id, anchors, style, { ...baseOptions, extendRight: true });
+    __publicField(this, "type", "ray");
+    __publicField(this, "_rayOptions");
+    this._rayOptions = {
+      ...this._options,
+      showAngle: showAngle ?? false
+    };
+  }
+  get rayOptions() {
+    return this._rayOptions;
+  }
+  setRayOptions(options) {
+    this._rayOptions = { ...this._rayOptions, ...options };
+    this.requestUpdate();
+  }
+  paneViews() {
+    return [new RayPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end,
+      extendLeft: false,
+      extendRight: true
+      // Always extend right for ray
+    };
+    return [lineGeometry];
+  }
+  clone(newId) {
+    return new Ray(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._rayOptions }
+    );
+  }
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new Ray(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class ArrowPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ArrowPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ArrowPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    drawLine(ctx, start, end, pixelRatio);
+    ctx.fillStyle = this._drawing.style.lineColor;
+    const arrowSize = this._drawing.arrowOptions.arrowSize ?? 12;
+    drawFilledArrowHead(ctx, start, end, arrowSize, pixelRatio);
+    if (this._drawing.arrowOptions.showBothEnds) {
+      drawFilledArrowHead(ctx, end, start, arrowSize, pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+class Arrow extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { arrowSize, showBothEnds, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "arrow");
+    __publicField(this, "_arrowOptions");
+    this._arrowOptions = {
+      ...this._options,
+      arrowSize: arrowSize ?? 12,
+      showBothEnds: showBothEnds ?? false
+    };
+  }
+  get arrowOptions() {
+    return this._arrowOptions;
+  }
+  setArrowOptions(options) {
+    this._arrowOptions = { ...this._arrowOptions, ...options };
+    this.requestUpdate();
+  }
+  paneViews() {
+    return [new ArrowPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end
+    };
+    return [lineGeometry];
+  }
+  clone(newId) {
+    return new Arrow(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._arrowOptions }
+    );
+  }
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new Arrow(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class ExtendedLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ExtendedLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ExtendedLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const extended = extendLineToViewport(
+      start,
+      end,
+      viewport.width,
+      viewport.height,
+      true,
+      true
+    );
+    drawLine(ctx, extended.start, extended.end, pixelRatio);
+    if (this._drawing.extendedLineOptions.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      const labelPos = midpoint(start, end);
+      drawLabel(
+        ctx,
+        `${angle.toFixed(1)}°`,
+        { x: labelPos.x, y: labelPos.y - 15 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+class ExtendedLine extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showAngle, ...baseOptions } = options;
+    super(id, anchors, style, { ...baseOptions, extendLeft: true, extendRight: true });
+    __publicField(this, "type", "extended-line");
+    __publicField(this, "_extendedLineOptions");
+    this._extendedLineOptions = {
+      ...this._options,
+      showAngle: showAngle ?? false
+    };
+  }
+  get extendedLineOptions() {
+    return this._extendedLineOptions;
+  }
+  setExtendedLineOptions(options) {
+    this._extendedLineOptions = { ...this._extendedLineOptions, ...options };
+    this.requestUpdate();
+  }
+  paneViews() {
+    return [new ExtendedLinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end,
+      extendLeft: true,
+      extendRight: true
+    };
+    return [lineGeometry];
+  }
+  clone(newId) {
+    return new ExtendedLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._extendedLineOptions }
+    );
+  }
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new ExtendedLine(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class CrossLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new CrossLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class CrossLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    drawLine(ctx, { x: 0, y: y2 }, { x: viewport.width, y: y2 }, pixelRatio);
+    drawLine(ctx, { x: x2, y: 0 }, { x: x2, y: viewport.height }, pixelRatio);
+    const options = this._drawing.crossLineOptions;
+    if (options.showPrice) {
+      drawLabel(
+        ctx,
+        formatPrice(anchor.price),
+        { x: viewport.width - 10, y: y2 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    if (options.showTime) {
+      drawLabel(
+        ctx,
+        String(anchor.time),
+        { x: x2, y: viewport.height - 10 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _CrossLine = class _CrossLine extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrice, showTime, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "cross-line");
+    __publicField(this, "_crossLineOptions");
+    this._crossLineOptions = {
+      ...this._options,
+      showPrice: showPrice ?? true,
+      showTime: showTime ?? true
+    };
+  }
+  get crossLineOptions() {
+    return this._crossLineOptions;
+  }
+  setCrossLineOptions(options) {
+    this._crossLineOptions = { ...this._crossLineOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _CrossLine.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new CrossLinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: { x: 0, y: y2 },
+      end: { x: viewport.width, y: y2 }
+    });
+    geometries.push({
+      type: "line",
+      start: { x: x2, y: 0 },
+      end: { x: x2, y: viewport.height }
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return false;
+    return Math.abs(point.x - x2) <= _CrossLine.HIT_THRESHOLD || Math.abs(point.y - y2) <= _CrossLine.HIT_THRESHOLD;
+  }
+  clone(newId) {
+    return new _CrossLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._crossLineOptions }
+    );
+  }
+  static create(id, anchor, style, options) {
+    return new _CrossLine(id, [anchor], style, options);
+  }
+};
+__publicField(_CrossLine, "REQUIRED_ANCHORS", 1);
+__publicField(_CrossLine, "HIT_THRESHOLD", 5);
+let CrossLine = _CrossLine;
+class InfoLinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new InfoLinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class InfoLinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    drawLine(ctx, start, end, pixelRatio);
+    ctx.fillStyle = this._drawing.style.lineColor;
+    ctx.beginPath();
+    ctx.arc(start.x * pixelRatio, start.y * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(end.x * pixelRatio, end.y * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const options = this._drawing.infoLineOptions;
+    const labelParts = [];
+    if (options.showDistance) {
+      const distance = distanceBetweenPoints(start, end);
+      labelParts.push(`${distance.toFixed(0)}px`);
+    }
+    if (options.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      labelParts.push(`${angle.toFixed(1)}°`);
+    }
+    if (options.showPriceChange) {
+      const priceChange = this._drawing.getPriceChange();
+      const sign = priceChange.absolute >= 0 ? "+" : "";
+      labelParts.push(`${sign}${formatPrice(priceChange.absolute)}`);
+    }
+    if (options.showPercentChange) {
+      const priceChange = this._drawing.getPriceChange();
+      const sign = priceChange.percentage >= 0 ? "+" : "";
+      labelParts.push(`${sign}${priceChange.percentage.toFixed(2)}%`);
+    }
+    if (options.showBars) {
+      const bars = this._drawing.getTimeSpan();
+      labelParts.push(`${bars} bars`);
+    }
+    if (labelParts.length > 0) {
+      const labelPos = midpoint(start, end);
+      drawLabel(
+        ctx,
+        labelParts.join(" | "),
+        { x: labelPos.x, y: labelPos.y - 20 },
+        {
+          font: this._drawing.style.labelFont || "11px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "DD",
+          padding: 6,
+          borderRadius: 4
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+class InfoLine extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showDistance, showAngle, showPriceChange, showPercentChange, showBars, showTime, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "info-line");
+    __publicField(this, "_infoLineOptions");
+    this._infoLineOptions = {
+      ...this._options,
+      showDistance: showDistance ?? true,
+      showAngle: showAngle ?? true,
+      showPriceChange: showPriceChange ?? true,
+      showPercentChange: showPercentChange ?? true,
+      showBars: showBars ?? true,
+      showTime: showTime ?? false
+    };
+  }
+  get infoLineOptions() {
+    return this._infoLineOptions;
+  }
+  setInfoLineOptions(options) {
+    this._infoLineOptions = { ...this._infoLineOptions, ...options };
+    this.requestUpdate();
+  }
+  paneViews() {
+    return [new InfoLinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end
+    };
+    geometries.push(lineGeometry);
+    const labelGeometries = this.computeLabelGeometry(start, end);
+    geometries.push(...labelGeometries);
+    return geometries;
+  }
+  computeLabelGeometry(start, end) {
+    const labels = [];
+    const labelPosition = midpoint(start, end);
+    const offset = 20;
+    const labelParts = [];
+    if (this._infoLineOptions.showDistance) {
+      const distance = distanceBetweenPoints(start, end);
+      labelParts.push(`${distance.toFixed(0)}px`);
+    }
+    if (this._infoLineOptions.showAngle) {
+      const angle = getLineAngleDegrees(start, end);
+      labelParts.push(`${angle.toFixed(1)}°`);
+    }
+    if (this._infoLineOptions.showPriceChange) {
+      const { absolute } = this.getPriceChange();
+      const sign = absolute >= 0 ? "+" : "";
+      labelParts.push(`${sign}${formatPrice(absolute)}`);
+    }
+    if (this._infoLineOptions.showPercentChange) {
+      const { percentage } = this.getPriceChange();
+      const sign = percentage >= 0 ? "+" : "";
+      labelParts.push(`${sign}${percentage.toFixed(2)}%`);
+    }
+    if (this._infoLineOptions.showBars) {
+      const bars = this.getTimeSpan();
+      labelParts.push(`${bars} bars`);
+    }
+    if (labelParts.length > 0) {
+      labels.push({
+        type: "text",
+        position: { x: labelPosition.x, y: labelPosition.y - offset },
+        text: labelParts.join(" | "),
+        font: this._style.labelFont,
+        color: this._style.labelColor,
+        align: "center",
+        baseline: "bottom"
+      });
+    }
+    return labels;
+  }
+  /**
+   * Get all measurement info as an object
+   */
+  getMeasurements(viewport) {
+    if (!this.isValid()) return null;
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return null;
+    const { absolute, percentage } = this.getPriceChange();
+    return {
+      distance: distanceBetweenPoints(start, end),
+      angle: getLineAngleDegrees(start, end),
+      priceChange: absolute,
+      percentChange: percentage,
+      bars: this.getTimeSpan()
+    };
+  }
+  clone(newId) {
+    return new InfoLine(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._infoLineOptions }
+    );
+  }
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new InfoLine(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class TrendAnglePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TrendAnglePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TrendAnglePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const start = this._drawing.anchorToPixel(anchors[0], viewport);
+    const end = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!start || !end) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    drawLine(ctx, start, end, pixelRatio);
+    const options = this._drawing.trendAngleOptions;
+    if (options.showArc) {
+      const arcRadius = (options.arcRadius ?? 40) * pixelRatio;
+      const angle = Math.atan2(start.y - end.y, end.x - start.x);
+      ctx.save();
+      ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
+      ctx.strokeStyle = this._drawing.style.lineColor + "80";
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+      ctx.lineTo((start.x + arcRadius / pixelRatio + 20) * pixelRatio, start.y * pixelRatio);
+      ctx.stroke();
+      ctx.restore();
+      ctx.beginPath();
+      ctx.strokeStyle = this._drawing.style.lineColor;
+      ctx.lineWidth = 2 * pixelRatio;
+      if (angle >= 0) {
+        ctx.arc(start.x * pixelRatio, start.y * pixelRatio, arcRadius, 0, -angle, true);
+      } else {
+        ctx.arc(start.x * pixelRatio, start.y * pixelRatio, arcRadius, 0, -angle, false);
+      }
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.fillStyle = this._drawing.style.lineColor + "20";
+      ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+      if (angle >= 0) {
+        ctx.arc(start.x * pixelRatio, start.y * pixelRatio, arcRadius, 0, -angle, true);
+      } else {
+        ctx.arc(start.x * pixelRatio, start.y * pixelRatio, arcRadius, 0, -angle, false);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (options.showDegrees) {
+      const angleDeg = getLineAngleDegrees(start, end);
+      const labelRadius = (options.arcRadius ?? 40) + 15;
+      const midAngle = Math.atan2(start.y - end.y, end.x - start.x) / 2;
+      const labelX = start.x + labelRadius * Math.cos(-midAngle);
+      const labelY = start.y - labelRadius * Math.sin(-midAngle);
+      drawLabel(
+        ctx,
+        `${angleDeg.toFixed(1)}°`,
+        { x: labelX, y: labelY },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+class TrendAngle extends BaseLine {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showArc, arcRadius, showDegrees, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "trend-angle");
+    __publicField(this, "_trendAngleOptions");
+    this._trendAngleOptions = {
+      ...this._options,
+      showArc: showArc ?? true,
+      arcRadius: arcRadius ?? 40,
+      showDegrees: showDegrees ?? true
+    };
+  }
+  get trendAngleOptions() {
+    return this._trendAngleOptions;
+  }
+  setTrendAngleOptions(options) {
+    this._trendAngleOptions = { ...this._trendAngleOptions, ...options };
+    this.requestUpdate();
+  }
+  paneViews() {
+    return [new TrendAnglePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const end = this.anchorToPixel(this._anchors[1], viewport);
+    if (!start || !end) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start,
+      end
+    };
+    geometries.push(lineGeometry);
+    if (this._trendAngleOptions.showArc) {
+      const angle = this.getAngleRadians(start, end);
+      const arcGeometry = {
+        type: "arc",
+        center: start,
+        radius: this._trendAngleOptions.arcRadius ?? 40,
+        startAngle: 0,
+        endAngle: angle
+      };
+      geometries.push(arcGeometry);
+    }
+    return geometries;
+  }
+  /**
+   * Get the angle in radians (from horizontal)
+   */
+  getAngleRadians(start, end) {
+    return Math.atan2(start.y - end.y, end.x - start.x);
+  }
+  /**
+   * Get the angle in degrees
+   */
+  getAngle() {
+    if (!this.isValid()) return 0;
+    return getLineAngleDegrees(
+      { x: 0, y: 0 },
+      {
+        x: this._anchors[1].price - this._anchors[0].price,
+        y: 0
+      }
+    );
+  }
+  clone(newId) {
+    return new TrendAngle(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._trendAngleOptions }
+    );
+  }
+  static create(id, startAnchor, endAnchor, style, options) {
+    return new TrendAngle(id, [startAnchor, endAnchor], style, options);
+  }
+}
+class HorizontalRayPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new HorizontalRayPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class HorizontalRayPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const options = this._drawing.horizontalRayOptions;
+    const direction = options.direction ?? "right";
+    const start = { x: x2, y: y2 };
+    const end = {
+      x: direction === "right" ? viewport.width : 0,
+      y: y2
+    };
+    drawLine(ctx, start, end, pixelRatio);
+    ctx.fillStyle = this._drawing.style.lineColor;
+    ctx.beginPath();
+    ctx.arc(x2 * pixelRatio, y2 * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const arrowSize = 8 * pixelRatio;
+    const arrowX = direction === "right" ? (viewport.width - 15) * pixelRatio : 15 * pixelRatio;
+    ctx.beginPath();
+    if (direction === "right") {
+      ctx.moveTo(arrowX, y2 * pixelRatio);
+      ctx.lineTo(arrowX - arrowSize, y2 * pixelRatio - arrowSize / 2);
+      ctx.lineTo(arrowX - arrowSize, y2 * pixelRatio + arrowSize / 2);
+    } else {
+      ctx.moveTo(arrowX, y2 * pixelRatio);
+      ctx.lineTo(arrowX + arrowSize, y2 * pixelRatio - arrowSize / 2);
+      ctx.lineTo(arrowX + arrowSize, y2 * pixelRatio + arrowSize / 2);
+    }
+    ctx.closePath();
+    ctx.fill();
+    if (options.showPrice) {
+      const labelX = direction === "right" ? viewport.width - 10 : 10;
+      drawLabel(
+        ctx,
+        formatPrice(anchor.price),
+        { x: labelX, y: y2 },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _HorizontalRay = class _HorizontalRay extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrice, direction, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "horizontal-ray");
+    __publicField(this, "_horizontalRayOptions");
+    this._horizontalRayOptions = {
+      ...this._options,
+      showPrice: showPrice ?? true,
+      direction: direction ?? "right"
+    };
+  }
+  get horizontalRayOptions() {
+    return this._horizontalRayOptions;
+  }
+  setHorizontalRayOptions(options) {
+    this._horizontalRayOptions = { ...this._horizontalRayOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _HorizontalRay.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new HorizontalRayPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return [];
+    const geometries = [];
+    const lineGeometry = {
+      type: "line",
+      start: { x: x2, y: y2 },
+      end: {
+        x: this._horizontalRayOptions.direction === "right" ? viewport.width : 0,
+        y: y2
+      }
+    };
+    geometries.push(lineGeometry);
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const anchor = this._anchors[0];
+    const x2 = viewport.timeScale.timeToCoordinate(anchor.time);
+    const y2 = viewport.priceScale.priceToCoordinate(anchor.price);
+    if (x2 === null || y2 === null) return false;
+    if (Math.abs(point.y - y2) > _HorizontalRay.HIT_THRESHOLD) return false;
+    if (this._horizontalRayOptions.direction === "right") {
+      return point.x >= x2;
+    } else {
+      return point.x <= x2;
+    }
+  }
+  clone(newId) {
+    return new _HorizontalRay(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._horizontalRayOptions }
+    );
+  }
+  static create(id, time, price, style, options) {
+    return new _HorizontalRay(id, [{ time, price }], style, options);
+  }
+};
+__publicField(_HorizontalRay, "REQUIRED_ANCHORS", 1);
+__publicField(_HorizontalRay, "HIT_THRESHOLD", 5);
+let HorizontalRay = _HorizontalRay;
+class RectanglePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new RectanglePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class RectanglePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const topLeft = {
+      x: Math.min(p1.x, p2.x),
+      y: Math.min(p1.y, p2.y)
+    };
+    const width = Math.abs(p2.x - p1.x);
+    const height = Math.abs(p2.y - p1.y);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (this._drawing.rectangleOptions.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fillRect(
+        topLeft.x * pixelRatio,
+        topLeft.y * pixelRatio,
+        width * pixelRatio,
+        height * pixelRatio
+      );
+    }
+    drawRect(ctx, topLeft, width, height, false, pixelRatio);
+    if (this._drawing.rectangleOptions.showDimensions) {
+      const priceRange = this._drawing.getPriceRange();
+      const labelText = `$${formatPrice(priceRange.range)}`;
+      const centerX = topLeft.x + width / 2;
+      const centerY = topLeft.y + height / 2;
+      drawLabel(
+        ctx,
+        labelText,
+        { x: centerX, y: centerY },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 4,
+          borderRadius: 3
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Rectangle = class _Rectangle extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, showDimensions, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "rectangle");
+    __publicField(this, "_rectangleOptions");
+    this._rectangleOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      showDimensions: showDimensions ?? false
+    };
+  }
+  get rectangleOptions() {
+    return this._rectangleOptions;
+  }
+  setRectangleOptions(options) {
+    this._rectangleOptions = { ...this._rectangleOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Rectangle.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new RectanglePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const topLeft = {
+      x: Math.min(p1.x, p2.x),
+      y: Math.min(p1.y, p2.y)
+    };
+    const width = Math.abs(p2.x - p1.x);
+    const height = Math.abs(p2.y - p1.y);
+    const rectGeometry = {
+      type: "rectangle",
+      topLeft,
+      width,
+      height
+    };
+    return [rectGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    if (this._rectangleOptions.filled) {
+      return point.x >= left && point.x <= right && point.y >= top && point.y <= bottom;
+    }
+    const nearLeft = Math.abs(point.x - left) <= _Rectangle.HIT_THRESHOLD && point.y >= top && point.y <= bottom;
+    const nearRight = Math.abs(point.x - right) <= _Rectangle.HIT_THRESHOLD && point.y >= top && point.y <= bottom;
+    const nearTop = Math.abs(point.y - top) <= _Rectangle.HIT_THRESHOLD && point.x >= left && point.x <= right;
+    const nearBottom = Math.abs(point.y - bottom) <= _Rectangle.HIT_THRESHOLD && point.x >= left && point.x <= right;
+    return nearLeft || nearRight || nearTop || nearBottom;
+  }
+  /**
+   * Get price range of the rectangle
+   */
+  getPriceRange() {
+    if (!this.isValid()) return { min: 0, max: 0, range: 0 };
+    const min = Math.min(this._anchors[0].price, this._anchors[1].price);
+    const max = Math.max(this._anchors[0].price, this._anchors[1].price);
+    return { min, max, range: max - min };
+  }
+  clone(newId) {
+    return new _Rectangle(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._rectangleOptions }
+    );
+  }
+  static create(id, corner1, corner2, style, options) {
+    return new _Rectangle(id, [corner1, corner2], style, options);
+  }
+};
+__publicField(_Rectangle, "REQUIRED_ANCHORS", 2);
+__publicField(_Rectangle, "HIT_THRESHOLD", 5);
+let Rectangle = _Rectangle;
+class CirclePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new CirclePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class CirclePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const center = this._drawing.anchorToPixel(anchors[0], viewport);
+    const edge = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!center || !edge) return;
+    const radius = distanceBetweenPoints(center, edge);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (this._drawing.circleOptions.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+    }
+    drawCircle(ctx, center, radius, this._drawing.circleOptions.filled ?? false, pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Circle = class _Circle extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "circle");
+    __publicField(this, "_circleOptions");
+    this._circleOptions = {
+      ...this._options,
+      filled: filled ?? true
+    };
+  }
+  get circleOptions() {
+    return this._circleOptions;
+  }
+  setCircleOptions(options) {
+    this._circleOptions = { ...this._circleOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Circle.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new CirclePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    const edge = this.anchorToPixel(this._anchors[1], viewport);
+    if (!center || !edge) return [];
+    const radius = distanceBetweenPoints(center, edge);
+    const arcGeometry = {
+      type: "arc",
+      center,
+      radius,
+      startAngle: 0,
+      endAngle: Math.PI * 2
+    };
+    return [arcGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    const edge = this.anchorToPixel(this._anchors[1], viewport);
+    if (!center || !edge) return false;
+    const radius = distanceBetweenPoints(center, edge);
+    const distToCenter = distanceBetweenPoints(point, center);
+    if (this._circleOptions.filled) {
+      return distToCenter <= radius;
+    }
+    return Math.abs(distToCenter - radius) <= _Circle.HIT_THRESHOLD;
+  }
+  /**
+   * Get the radius in pixels (requires viewport)
+   */
+  getRadius(viewport) {
+    if (!this.isValid()) return 0;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    const edge = this.anchorToPixel(this._anchors[1], viewport);
+    if (!center || !edge) return 0;
+    return distanceBetweenPoints(center, edge);
+  }
+  clone(newId) {
+    return new _Circle(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._circleOptions }
+    );
+  }
+  static create(id, center, edge, style, options) {
+    return new _Circle(id, [center, edge], style, options);
+  }
+};
+__publicField(_Circle, "REQUIRED_ANCHORS", 2);
+__publicField(_Circle, "HIT_THRESHOLD", 5);
+let Circle = _Circle;
+class TrianglePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TrianglePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TrianglePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const points = [];
+    for (const anchor of anchors) {
+      const p2 = this._drawing.anchorToPixel(anchor, viewport);
+      if (!p2) return;
+      points.push(p2);
+    }
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+    ctx.lineTo(points[1].x * pixelRatio, points[1].y * pixelRatio);
+    ctx.lineTo(points[2].x * pixelRatio, points[2].y * pixelRatio);
+    ctx.closePath();
+    if (this._drawing.triangleOptions.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fill();
+    }
+    ctx.stroke();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Triangle = class _Triangle extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "triangle");
+    __publicField(this, "_triangleOptions");
+    this._triangleOptions = {
+      ...this._options,
+      filled: filled ?? true
+    };
+  }
+  get triangleOptions() {
+    return this._triangleOptions;
+  }
+  setTriangleOptions(options) {
+    this._triangleOptions = { ...this._triangleOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Triangle.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new TrianglePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (!p2) return [];
+      points.push(p2);
+    }
+    const polygonGeometry = {
+      type: "polygon",
+      points,
+      closed: true
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (!p2) return false;
+      points.push(p2);
+    }
+    if (this._triangleOptions.filled) {
+      return this.isPointInTriangle(point, points[0], points[1], points[2]);
+    }
+    for (let i = 0; i < 3; i++) {
+      const next = (i + 1) % 3;
+      const dist = distanceToLineSegment(point, points[i], points[next]);
+      if (dist <= _Triangle.HIT_THRESHOLD) return true;
+    }
+    return false;
+  }
+  isPointInTriangle(p2, a2, b2, c2) {
+    const sign = (p1, p22, p3) => (p1.x - p3.x) * (p22.y - p3.y) - (p22.x - p3.x) * (p1.y - p3.y);
+    const d1 = sign(p2, a2, b2);
+    const d2 = sign(p2, b2, c2);
+    const d3 = sign(p2, c2, a2);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+  clone(newId) {
+    return new _Triangle(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._triangleOptions }
+    );
+  }
+  static create(id, p1, p2, p3, style, options) {
+    return new _Triangle(id, [p1, p2, p3], style, options);
+  }
+};
+__publicField(_Triangle, "REQUIRED_ANCHORS", 3);
+__publicField(_Triangle, "HIT_THRESHOLD", 5);
+let Triangle = _Triangle;
+class PriceRangePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PriceRangePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "bottom";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PriceRangePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const y1 = viewport.priceScale.priceToCoordinate(anchors[0].price);
+    const y2 = viewport.priceScale.priceToCoordinate(anchors[1].price);
+    if (y1 === null || y2 === null) return;
+    const top = Math.min(y1, y2);
+    const bottom = Math.max(y1, y2);
+    const height = bottom - top;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fillRect(0, top * pixelRatio, viewport.width * pixelRatio, height * pixelRatio);
+    }
+    drawLine(ctx, { x: 0, y: top }, { x: viewport.width, y: top }, pixelRatio);
+    drawLine(ctx, { x: 0, y: bottom }, { x: viewport.width, y: bottom }, pixelRatio);
+    const options = this._drawing.priceRangeOptions;
+    const rangeInfo = this._drawing.getRangeInfo();
+    const centerY = (top + bottom) / 2;
+    const labelParts = [];
+    if (options.showRange) {
+      labelParts.push(`$${formatPrice(rangeInfo.range)}`);
+    }
+    if (options.showPercentage) {
+      const sign = rangeInfo.percentage >= 0 ? "+" : "";
+      labelParts.push(`${sign}${rangeInfo.percentage.toFixed(2)}%`);
+    }
+    if (labelParts.length > 0) {
+      drawLabel(
+        ctx,
+        labelParts.join(" | "),
+        { x: viewport.width / 2, y: centerY },
+        {
+          font: this._drawing.style.labelFont || "12px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "CC",
+          padding: 6,
+          borderRadius: 4
+        },
+        pixelRatio
+      );
+    }
+    if (options.showPrices) {
+      drawLabel(
+        ctx,
+        formatPrice(rangeInfo.max),
+        { x: viewport.width - 10, y: top },
+        {
+          font: "11px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "AA",
+          padding: 3,
+          borderRadius: 2
+        },
+        pixelRatio
+      );
+      drawLabel(
+        ctx,
+        formatPrice(rangeInfo.min),
+        { x: viewport.width - 10, y: bottom },
+        {
+          font: "11px sans-serif",
+          textColor: "#ffffff",
+          backgroundColor: this._drawing.style.lineColor + "AA",
+          padding: 3,
+          borderRadius: 2
+        },
+        pixelRatio
+      );
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _PriceRange = class _PriceRange extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showRange, showPercentage, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "price-range");
+    __publicField(this, "_priceRangeOptions");
+    this._priceRangeOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showRange: showRange ?? true,
+      showPercentage: showPercentage ?? true
+    };
+  }
+  get priceRangeOptions() {
+    return this._priceRangeOptions;
+  }
+  setPriceRangeOptions(options) {
+    this._priceRangeOptions = { ...this._priceRangeOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _PriceRange.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PriceRangePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const y1 = viewport.priceScale.priceToCoordinate(this._anchors[0].price);
+    const y2 = viewport.priceScale.priceToCoordinate(this._anchors[1].price);
+    if (y1 === null || y2 === null) return [];
+    const top = Math.min(y1, y2);
+    const height = Math.abs(y2 - y1);
+    const geometries = [];
+    const rectGeometry = {
+      type: "rectangle",
+      topLeft: { x: 0, y: top },
+      width: viewport.width,
+      height
+    };
+    geometries.push(rectGeometry);
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const y1 = viewport.priceScale.priceToCoordinate(this._anchors[0].price);
+    const y2 = viewport.priceScale.priceToCoordinate(this._anchors[1].price);
+    if (y1 === null || y2 === null) return false;
+    const top = Math.min(y1, y2);
+    const bottom = Math.max(y1, y2);
+    return point.y >= top && point.y <= bottom;
+  }
+  /**
+   * Get the price range information
+   */
+  getRangeInfo() {
+    if (!this.isValid()) return { min: 0, max: 0, range: 0, percentage: 0 };
+    const min = Math.min(this._anchors[0].price, this._anchors[1].price);
+    const max = Math.max(this._anchors[0].price, this._anchors[1].price);
+    const range = max - min;
+    const percentage = min !== 0 ? range / min * 100 : 0;
+    return { min, max, range, percentage };
+  }
+  clone(newId) {
+    return new _PriceRange(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._priceRangeOptions }
+    );
+  }
+  static create(id, price1, price2, time, style, options) {
+    return new _PriceRange(
+      id,
+      [
+        { time, price: price1 },
+        { time, price: price2 }
+      ],
+      style,
+      options
+    );
+  }
+};
+__publicField(_PriceRange, "REQUIRED_ANCHORS", 2);
+__publicField(_PriceRange, "HIT_THRESHOLD", 5);
+let PriceRange = _PriceRange;
+class ParallelChannelPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ParallelChannelPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ParallelChannelPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p3 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return;
+    const offset = this.calculateOffset(p1, p2, p3);
+    const p1Parallel = { x: p1.x + offset.x, y: p1.y + offset.y };
+    const p2Parallel = { x: p2.x + offset.x, y: p2.y + offset.y };
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const options = this._drawing.channelOptions;
+    let drawP1 = p1, drawP2 = p2;
+    let drawP1P = p1Parallel, drawP2P = p2Parallel;
+    if (options.extendLines) {
+      const extended1 = extendLineToViewport(p1, p2, viewport.width, viewport.height, true, true);
+      const extended2 = extendLineToViewport(p1Parallel, p2Parallel, viewport.width, viewport.height, true, true);
+      drawP1 = extended1.start;
+      drawP2 = extended1.end;
+      drawP1P = extended2.start;
+      drawP2P = extended2.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(drawP1.x * pixelRatio, drawP1.y * pixelRatio);
+      ctx.lineTo(drawP2.x * pixelRatio, drawP2.y * pixelRatio);
+      ctx.lineTo(drawP2P.x * pixelRatio, drawP2P.y * pixelRatio);
+      ctx.lineTo(drawP1P.x * pixelRatio, drawP1P.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    drawLine(ctx, drawP1, drawP2, pixelRatio);
+    drawLine(ctx, drawP1P, drawP2P, pixelRatio);
+    if (options.showMiddleLine) {
+      const p1Middle = { x: (p1.x + p1Parallel.x) / 2, y: (p1.y + p1Parallel.y) / 2 };
+      const p2Middle = { x: (p2.x + p2Parallel.x) / 2, y: (p2.y + p2Parallel.y) / 2 };
+      let drawP1M = p1Middle, drawP2M = p2Middle;
+      if (options.extendLines) {
+        const extendedM = extendLineToViewport(p1Middle, p2Middle, viewport.width, viewport.height, true, true);
+        drawP1M = extendedM.start;
+        drawP2M = extendedM.end;
+      }
+      drawDashedLine(ctx, drawP1M, drawP2M, [5, 5], pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  calculateOffset(p1, p2, p3) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len === 0) return { x: 0, y: p3.y - p1.y };
+    const nx = -dy / len;
+    const ny = dx / len;
+    const vx = p3.x - p1.x;
+    const vy = p3.y - p1.y;
+    const dist = vx * nx + vy * ny;
+    return { x: nx * dist, y: ny * dist };
+  }
+}
+const _ParallelChannel = class _ParallelChannel extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, showMiddleLine, extendLines, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "parallel-channel");
+    __publicField(this, "_channelOptions");
+    this._channelOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      showMiddleLine: showMiddleLine ?? true,
+      extendLines: extendLines ?? false
+    };
+  }
+  get channelOptions() {
+    return this._channelOptions;
+  }
+  setChannelOptions(options) {
+    this._channelOptions = { ...this._channelOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ParallelChannel.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ParallelChannelPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: p1,
+      end: p2,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    const offset = this.calculateOffset(p1, p2, p3);
+    const p1Parallel = { x: p1.x + offset.x, y: p1.y + offset.y };
+    const p2Parallel = { x: p2.x + offset.x, y: p2.y + offset.y };
+    geometries.push({
+      type: "line",
+      start: p1Parallel,
+      end: p2Parallel,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    if (this._channelOptions.showMiddleLine) {
+      const p1Middle = { x: (p1.x + p1Parallel.x) / 2, y: (p1.y + p1Parallel.y) / 2 };
+      const p2Middle = { x: (p2.x + p2Parallel.x) / 2, y: (p2.y + p2Parallel.y) / 2 };
+      geometries.push({
+        type: "line",
+        start: p1Middle,
+        end: p2Middle,
+        extendLeft: this._channelOptions.extendLines,
+        extendRight: this._channelOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  calculateOffset(p1, p2, p3) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len === 0) return { x: 0, y: p3.y - p1.y };
+    const nx = -dy / len;
+    const ny = dx / len;
+    const vx = p3.x - p1.x;
+    const vy = p3.y - p1.y;
+    const dist = vx * nx + vy * ny;
+    return { x: nx * dist, y: ny * dist };
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    if (distanceToLineSegment(point, p1, p2) <= _ParallelChannel.HIT_THRESHOLD) return true;
+    const offset = this.calculateOffset(p1, p2, p3);
+    const p1Parallel = { x: p1.x + offset.x, y: p1.y + offset.y };
+    const p2Parallel = { x: p2.x + offset.x, y: p2.y + offset.y };
+    if (distanceToLineSegment(point, p1Parallel, p2Parallel) <= _ParallelChannel.HIT_THRESHOLD) return true;
+    if (this._channelOptions.filled) {
+      const minX = Math.min(p1.x, p2.x, p1Parallel.x, p2Parallel.x);
+      const maxX = Math.max(p1.x, p2.x, p1Parallel.x, p2Parallel.x);
+      const minY = Math.min(p1.y, p2.y, p1Parallel.y, p2Parallel.y);
+      const maxY = Math.max(p1.y, p2.y, p1Parallel.y, p2Parallel.y);
+      if (point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _ParallelChannel(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._channelOptions }
+    );
+  }
+  static create(id, start, end, width, style, options) {
+    return new _ParallelChannel(id, [start, end, width], style, options);
+  }
+};
+__publicField(_ParallelChannel, "REQUIRED_ANCHORS", 3);
+__publicField(_ParallelChannel, "HIT_THRESHOLD", 5);
+let ParallelChannel = _ParallelChannel;
+class RegressionTrendPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new RegressionTrendPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class RegressionTrendPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.channelOptions;
+    const { slope, stdDev } = this._drawing.calculateRegression(p1, p2);
+    const offset = stdDev * (options.standardDeviations ?? 2);
+    const len = Math.sqrt(1 + slope * slope);
+    const nx = -slope / len;
+    const ny = 1 / len;
+    const offsetX = nx * offset;
+    const offsetY = ny * offset;
+    const p1Upper = { x: p1.x + offsetX, y: p1.y + offsetY };
+    const p2Upper = { x: p2.x + offsetX, y: p2.y + offsetY };
+    const p1Lower = { x: p1.x - offsetX, y: p1.y - offsetY };
+    const p2Lower = { x: p2.x - offsetX, y: p2.y - offsetY };
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    let drawP1 = p1, drawP2 = p2;
+    let drawP1U = p1Upper, drawP2U = p2Upper;
+    let drawP1L = p1Lower, drawP2L = p2Lower;
+    if (options.extendLines) {
+      const extendedMid = extendLineToViewport(p1, p2, viewport.width, viewport.height, true, true);
+      const extendedUpper = extendLineToViewport(p1Upper, p2Upper, viewport.width, viewport.height, true, true);
+      const extendedLower = extendLineToViewport(p1Lower, p2Lower, viewport.width, viewport.height, true, true);
+      drawP1 = extendedMid.start;
+      drawP2 = extendedMid.end;
+      drawP1U = extendedUpper.start;
+      drawP2U = extendedUpper.end;
+      drawP1L = extendedLower.start;
+      drawP2L = extendedLower.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(drawP1U.x * pixelRatio, drawP1U.y * pixelRatio);
+      ctx.lineTo(drawP2U.x * pixelRatio, drawP2U.y * pixelRatio);
+      ctx.lineTo(drawP2L.x * pixelRatio, drawP2L.y * pixelRatio);
+      ctx.lineTo(drawP1L.x * pixelRatio, drawP1L.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    drawLine(ctx, drawP1U, drawP2U, pixelRatio);
+    drawLine(ctx, drawP1L, drawP2L, pixelRatio);
+    if (options.showMiddleLine) {
+      drawDashedLine(ctx, drawP1, drawP2, [5, 5], pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _RegressionTrend = class _RegressionTrend extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, showMiddleLine, extendLines, standardDeviations, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "regression-trend");
+    __publicField(this, "_channelOptions");
+    this._channelOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      showMiddleLine: showMiddleLine ?? true,
+      extendLines: extendLines ?? false,
+      standardDeviations: standardDeviations ?? 2
+    };
+  }
+  get channelOptions() {
+    return this._channelOptions;
+  }
+  setChannelOptions(options) {
+    this._channelOptions = { ...this._channelOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _RegressionTrend.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new RegressionTrendPaneView(this)];
+  }
+  /**
+   * Calculate linear regression parameters
+   */
+  calculateRegression(p1, p2) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    if (Math.abs(dx) < 1e-3) {
+      return { slope: 0, intercept: p1.y, stdDev: 20 };
+    }
+    const slope = dy / dx;
+    const intercept = p1.y - slope * p1.x;
+    const lineLength = Math.sqrt(dx * dx + dy * dy);
+    const stdDev = Math.max(10, lineLength * 0.1);
+    return { slope, intercept, stdDev };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const { slope, stdDev } = this.calculateRegression(p1, p2);
+    const offset = stdDev * (this._channelOptions.standardDeviations ?? 2);
+    const len = Math.sqrt(1 + slope * slope);
+    const nx = -slope / len;
+    const ny = 1 / len;
+    const offsetX = nx * offset;
+    const offsetY = ny * offset;
+    geometries.push({
+      type: "line",
+      start: p1,
+      end: p2,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    const p1Upper = { x: p1.x + offsetX, y: p1.y + offsetY };
+    const p2Upper = { x: p2.x + offsetX, y: p2.y + offsetY };
+    geometries.push({
+      type: "line",
+      start: p1Upper,
+      end: p2Upper,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    const p1Lower = { x: p1.x - offsetX, y: p1.y - offsetY };
+    const p2Lower = { x: p2.x - offsetX, y: p2.y - offsetY };
+    geometries.push({
+      type: "line",
+      start: p1Lower,
+      end: p2Lower,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    if (distanceToLineSegment(point, p1, p2) <= _RegressionTrend.HIT_THRESHOLD) return true;
+    const { slope, stdDev } = this.calculateRegression(p1, p2);
+    const offset = stdDev * (this._channelOptions.standardDeviations ?? 2);
+    const len = Math.sqrt(1 + slope * slope);
+    const nx = -slope / len;
+    const ny = 1 / len;
+    const offsetX = nx * offset;
+    const offsetY = ny * offset;
+    const p1Upper = { x: p1.x + offsetX, y: p1.y + offsetY };
+    const p2Upper = { x: p2.x + offsetX, y: p2.y + offsetY };
+    if (distanceToLineSegment(point, p1Upper, p2Upper) <= _RegressionTrend.HIT_THRESHOLD) return true;
+    const p1Lower = { x: p1.x - offsetX, y: p1.y - offsetY };
+    const p2Lower = { x: p2.x - offsetX, y: p2.y - offsetY };
+    if (distanceToLineSegment(point, p1Lower, p2Lower) <= _RegressionTrend.HIT_THRESHOLD) return true;
+    if (this._channelOptions.filled) {
+      const minX = Math.min(p1Upper.x, p2Upper.x, p1Lower.x, p2Lower.x);
+      const maxX = Math.max(p1Upper.x, p2Upper.x, p1Lower.x, p2Lower.x);
+      const minY = Math.min(p1Upper.y, p2Upper.y, p1Lower.y, p2Lower.y);
+      const maxY = Math.max(p1Upper.y, p2Upper.y, p1Lower.y, p2Lower.y);
+      if (point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _RegressionTrend(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._channelOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _RegressionTrend(id, [start, end], style, options);
+  }
+};
+__publicField(_RegressionTrend, "REQUIRED_ANCHORS", 2);
+__publicField(_RegressionTrend, "HIT_THRESHOLD", 5);
+let RegressionTrend = _RegressionTrend;
+class FlatTopBottomPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FlatTopBottomPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FlatTopBottomPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p3 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return;
+    const options = this._drawing.channelOptions;
+    const flatY = p3.y;
+    const flatStart = { x: p1.x, y: flatY };
+    const flatEnd = { x: p2.x, y: flatY };
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    let drawP1 = p1, drawP2 = p2;
+    let drawFlatStart = flatStart, drawFlatEnd = flatEnd;
+    if (options.extendLines) {
+      const extendedTrend = extendLineToViewport(p1, p2, viewport.width, viewport.height, true, true);
+      const extendedFlat = extendLineToViewport(flatStart, flatEnd, viewport.width, viewport.height, true, true);
+      drawP1 = extendedTrend.start;
+      drawP2 = extendedTrend.end;
+      drawFlatStart = extendedFlat.start;
+      drawFlatEnd = extendedFlat.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(drawP1.x * pixelRatio, drawP1.y * pixelRatio);
+      ctx.lineTo(drawP2.x * pixelRatio, drawP2.y * pixelRatio);
+      ctx.lineTo(drawFlatEnd.x * pixelRatio, drawFlatEnd.y * pixelRatio);
+      ctx.lineTo(drawFlatStart.x * pixelRatio, drawFlatStart.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    drawLine(ctx, drawP1, drawP2, pixelRatio);
+    drawLine(ctx, drawFlatStart, drawFlatEnd, pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _FlatTopBottom = class _FlatTopBottom extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, extendLines, flatPosition, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "flat-top-bottom");
+    __publicField(this, "_channelOptions");
+    this._channelOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      extendLines: extendLines ?? false,
+      flatPosition: flatPosition ?? "top"
+    };
+  }
+  get channelOptions() {
+    return this._channelOptions;
+  }
+  setChannelOptions(options) {
+    this._channelOptions = { ...this._channelOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FlatTopBottom.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FlatTopBottomPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: p1,
+      end: p2,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    const flatY = p3.y;
+    const flatStart = { x: p1.x, y: flatY };
+    const flatEnd = { x: p2.x, y: flatY };
+    geometries.push({
+      type: "line",
+      start: flatStart,
+      end: flatEnd,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    if (distanceToLineSegment(point, p1, p2) <= _FlatTopBottom.HIT_THRESHOLD) return true;
+    const flatY = p3.y;
+    const flatStart = { x: p1.x, y: flatY };
+    const flatEnd = { x: p2.x, y: flatY };
+    if (distanceToLineSegment(point, flatStart, flatEnd) <= _FlatTopBottom.HIT_THRESHOLD) return true;
+    if (this._channelOptions.filled) {
+      const minX = Math.min(p1.x, p2.x);
+      const maxX = Math.max(p1.x, p2.x);
+      const minY = Math.min(p1.y, p2.y, flatY);
+      const maxY = Math.max(p1.y, p2.y, flatY);
+      if (point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FlatTopBottom(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._channelOptions }
+    );
+  }
+  static create(id, start, end, flatLevel, style, options) {
+    return new _FlatTopBottom(id, [start, end, flatLevel], style, options);
+  }
+};
+__publicField(_FlatTopBottom, "REQUIRED_ANCHORS", 3);
+__publicField(_FlatTopBottom, "HIT_THRESHOLD", 5);
+let FlatTopBottom = _FlatTopBottom;
+class DisjointChannelPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new DisjointChannelPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class DisjointChannelPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p3 = this._drawing.anchorToPixel(anchors[2], viewport);
+    const p4 = this._drawing.anchorToPixel(anchors[3], viewport);
+    if (!p1 || !p2 || !p3 || !p4) return;
+    const options = this._drawing.channelOptions;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    let drawP1 = p1, drawP2 = p2;
+    let drawP3 = p3, drawP4 = p4;
+    if (options.extendLines) {
+      const extended1 = extendLineToViewport(p1, p2, viewport.width, viewport.height, true, true);
+      const extended2 = extendLineToViewport(p3, p4, viewport.width, viewport.height, true, true);
+      drawP1 = extended1.start;
+      drawP2 = extended1.end;
+      drawP3 = extended2.start;
+      drawP4 = extended2.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(drawP1.x * pixelRatio, drawP1.y * pixelRatio);
+      ctx.lineTo(drawP2.x * pixelRatio, drawP2.y * pixelRatio);
+      ctx.lineTo(drawP4.x * pixelRatio, drawP4.y * pixelRatio);
+      ctx.lineTo(drawP3.x * pixelRatio, drawP3.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    drawLine(ctx, drawP1, drawP2, pixelRatio);
+    drawLine(ctx, drawP3, drawP4, pixelRatio);
+    if (options.showMiddleLine) {
+      const midStart = {
+        x: (p1.x + p3.x) / 2,
+        y: (p1.y + p3.y) / 2
+      };
+      const midEnd = {
+        x: (p2.x + p4.x) / 2,
+        y: (p2.y + p4.y) / 2
+      };
+      let drawMidStart = midStart, drawMidEnd = midEnd;
+      if (options.extendLines) {
+        const extendedMid = extendLineToViewport(midStart, midEnd, viewport.width, viewport.height, true, true);
+        drawMidStart = extendedMid.start;
+        drawMidEnd = extendedMid.end;
+      }
+      drawDashedLine(ctx, drawMidStart, drawMidEnd, [5, 5], pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _DisjointChannel = class _DisjointChannel extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, extendLines, showMiddleLine, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "disjoint-channel");
+    __publicField(this, "_channelOptions");
+    this._channelOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      extendLines: extendLines ?? false,
+      showMiddleLine: showMiddleLine ?? false
+    };
+  }
+  get channelOptions() {
+    return this._channelOptions;
+  }
+  setChannelOptions(options) {
+    this._channelOptions = { ...this._channelOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _DisjointChannel.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new DisjointChannelPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    const p4 = this.anchorToPixel(this._anchors[3], viewport);
+    if (!p1 || !p2 || !p3 || !p4) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: p1,
+      end: p2,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    geometries.push({
+      type: "line",
+      start: p3,
+      end: p4,
+      extendLeft: this._channelOptions.extendLines,
+      extendRight: this._channelOptions.extendLines
+    });
+    if (this._channelOptions.showMiddleLine) {
+      const midStart = {
+        x: (p1.x + p3.x) / 2,
+        y: (p1.y + p3.y) / 2
+      };
+      const midEnd = {
+        x: (p2.x + p4.x) / 2,
+        y: (p2.y + p4.y) / 2
+      };
+      geometries.push({
+        type: "line",
+        start: midStart,
+        end: midEnd,
+        extendLeft: this._channelOptions.extendLines,
+        extendRight: this._channelOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    const p4 = this.anchorToPixel(this._anchors[3], viewport);
+    if (!p1 || !p2 || !p3 || !p4) return false;
+    if (distanceToLineSegment(point, p1, p2) <= _DisjointChannel.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p3, p4) <= _DisjointChannel.HIT_THRESHOLD) return true;
+    if (this._channelOptions.filled) {
+      if (this.isPointInPolygon(point, [p1, p2, p4, p3])) {
+        return true;
+      }
+    }
+    return false;
+  }
+  isPointInPolygon(point, polygon) {
+    let inside = false;
+    for (let i = 0, j2 = polygon.length - 1; i < polygon.length; j2 = i++) {
+      const xi2 = polygon[i].x, yi2 = polygon[i].y;
+      const xj = polygon[j2].x, yj = polygon[j2].y;
+      const intersect = yi2 > point.y !== yj > point.y && point.x < (xj - xi2) * (point.y - yi2) / (yj - yi2) + xi2;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+  clone(newId) {
+    return new _DisjointChannel(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._channelOptions }
+    );
+  }
+  static create(id, line1Start, line1End, line2Start, line2End, style, options) {
+    return new _DisjointChannel(id, [line1Start, line1End, line2Start, line2End], style, options);
+  }
+};
+__publicField(_DisjointChannel, "REQUIRED_ANCHORS", 4);
+__publicField(_DisjointChannel, "HIT_THRESHOLD", 5);
+let DisjointChannel = _DisjointChannel;
+const FIB_COLORS$1 = {
+  0: "#787B86",
+  0.236: "#F7525F",
+  0.382: "#FF9800",
+  0.5: "#4CAF50",
+  0.618: "#2196F3",
+  0.786: "#9C27B0",
+  1: "#787B86",
+  1.618: "#00BCD4",
+  2.618: "#E91E63"
+};
+class FibRetracementPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibRetracementPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibRetracementPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIBONACCI_LEVELS;
+    const price1 = anchors[0].price;
+    const price2 = anchors[1].price;
+    const priceRange = price2 - price1;
+    const minX = options.extendLines ? 0 : Math.min(p1.x, p2.x);
+    const maxX = options.extendLines ? viewport.width : Math.max(p1.x, p2.x);
+    if (this._drawing.style.fillColor) {
+      const sortedLevels = [...levels].sort((a2, b2) => a2 - b2);
+      for (let i = 0; i < sortedLevels.length - 1; i++) {
+        const level1 = sortedLevels[i];
+        const level2 = sortedLevels[i + 1];
+        const levelPrice1 = options.reverseDirection ? price2 - priceRange * level1 : price1 + priceRange * level1;
+        const levelPrice2 = options.reverseDirection ? price2 - priceRange * level2 : price1 + priceRange * level2;
+        const y1 = viewport.priceScale.priceToCoordinate(levelPrice1);
+        const y2 = viewport.priceScale.priceToCoordinate(levelPrice2);
+        if (y1 === null || y2 === null) continue;
+        ctx.fillStyle = this._drawing.style.fillColor;
+        ctx.globalAlpha = 0.1;
+        ctx.fillRect(
+          minX * pixelRatio,
+          Math.min(y1, y2) * pixelRatio,
+          (maxX - minX) * pixelRatio,
+          Math.abs(y2 - y1) * pixelRatio
+        );
+        ctx.globalAlpha = 1;
+      }
+    }
+    for (const level of levels) {
+      const price = options.reverseDirection ? price2 - priceRange * level : price1 + priceRange * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      const color = FIB_COLORS$1[level] ?? this._drawing.style.lineColor;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = this._drawing.style.lineWidth * pixelRatio;
+      drawLine(ctx, { x: minX, y: y2 }, { x: maxX, y: y2 }, pixelRatio);
+      const labelParts = [];
+      if (options.showPercentages) {
+        labelParts.push(`${(level * 100).toFixed(1)}%`);
+      }
+      if (options.showPrices) {
+        labelParts.push(formatPrice(price));
+      }
+      if (labelParts.length > 0) {
+        drawLabel(
+          ctx,
+          labelParts.join(" - "),
+          { x: maxX - 5, y: y2 },
+          {
+            font: "11px sans-serif",
+            textColor: "#ffffff",
+            backgroundColor: color + "CC",
+            padding: 3,
+            borderRadius: 2
+          },
+          pixelRatio
+        );
+      }
+    }
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.setLineDash([5, 5]);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.setLineDash([]);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIBONACCI_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618];
+const _FibRetracement = class _FibRetracement extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showPrices, showPercentages, extendLines, reverseDirection, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-retracement");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIBONACCI_LEVELS,
+      showPrices: showPrices ?? true,
+      showPercentages: showPercentages ?? true,
+      extendLines: extendLines ?? false,
+      reverseDirection: reverseDirection ?? false
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibRetracement.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibRetracementPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIBONACCI_LEVELS;
+    const price1 = this._anchors[0].price;
+    const price2 = this._anchors[1].price;
+    const priceRange = price2 - price1;
+    for (const level of levels) {
+      const price = this._fibOptions.reverseDirection ? price2 - priceRange * level : price1 + priceRange * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      geometries.push({
+        type: "line",
+        start: { x: this._fibOptions.extendLines ? 0 : Math.min(p1.x, p2.x), y: y2 },
+        end: { x: this._fibOptions.extendLines ? viewport.width : Math.max(p1.x, p2.x), y: y2 }
+      });
+    }
+    return geometries;
+  }
+  /**
+   * Calculate price at a specific Fibonacci level
+   */
+  getPriceAtLevel(level) {
+    if (!this.isValid()) return 0;
+    const price1 = this._anchors[0].price;
+    const price2 = this._anchors[1].price;
+    const priceRange = price2 - price1;
+    return this._fibOptions.reverseDirection ? price2 - priceRange * level : price1 + priceRange * level;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const levels = this._fibOptions.levels ?? FIBONACCI_LEVELS;
+    const price1 = this._anchors[0].price;
+    const price2 = this._anchors[1].price;
+    const priceRange = price2 - price1;
+    const minX = this._fibOptions.extendLines ? 0 : Math.min(p1.x, p2.x);
+    const maxX = this._fibOptions.extendLines ? viewport.width : Math.max(p1.x, p2.x);
+    for (const level of levels) {
+      const price = this._fibOptions.reverseDirection ? price2 - priceRange * level : price1 + priceRange * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      if (point.x >= minX && point.x <= maxX && Math.abs(point.y - y2) <= _FibRetracement.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibRetracement(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _FibRetracement(id, [start, end], style, options);
+  }
+};
+__publicField(_FibRetracement, "REQUIRED_ANCHORS", 2);
+__publicField(_FibRetracement, "HIT_THRESHOLD", 5);
+let FibRetracement = _FibRetracement;
+const FIB_COLORS = {
+  0: "#787B86",
+  0.236: "#F7525F",
+  0.382: "#FF9800",
+  0.5: "#4CAF50",
+  0.618: "#2196F3",
+  0.786: "#9C27B0",
+  1: "#787B86",
+  1.272: "#00BCD4",
+  1.618: "#E91E63",
+  2: "#795548",
+  2.618: "#607D8B",
+  3.618: "#9E9E9E",
+  4.236: "#FF5722"
+};
+class FibExtensionPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibExtensionPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibExtensionPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const pA = this._drawing.anchorToPixel(anchors[0], viewport);
+    const pB = this._drawing.anchorToPixel(anchors[1], viewport);
+    const pC = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!pA || !pB || !pC) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_EXTENSION_LEVELS;
+    const priceA = anchors[0].price;
+    const priceB = anchors[1].price;
+    const priceC = anchors[2].price;
+    const range = priceB - priceA;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    drawDashedLine(ctx, pA, pB, [5, 5], pixelRatio);
+    drawDashedLine(ctx, pB, pC, [5, 5], pixelRatio);
+    for (const level of levels) {
+      const price = priceC + range * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      const color = FIB_COLORS[level] ?? this._drawing.style.lineColor;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = this._drawing.style.lineWidth * pixelRatio;
+      const startX = options.extendLines ? 0 : pC.x;
+      drawLine(ctx, { x: startX, y: y2 }, { x: viewport.width, y: y2 }, pixelRatio);
+      const labelParts = [];
+      if (options.showPercentages) {
+        labelParts.push(`${(level * 100).toFixed(1)}%`);
+      }
+      if (options.showPrices) {
+        labelParts.push(formatPrice(price));
+      }
+      if (labelParts.length > 0) {
+        drawLabel(
+          ctx,
+          labelParts.join(" - "),
+          { x: viewport.width - 5, y: y2 },
+          {
+            font: "11px sans-serif",
+            textColor: "#ffffff",
+            backgroundColor: color + "CC",
+            padding: 3,
+            borderRadius: 2
+          },
+          pixelRatio
+        );
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_EXTENSION_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.272, 1.618, 2, 2.618, 3.618, 4.236];
+const _FibExtension = class _FibExtension extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showPrices, showPercentages, extendLines, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-extension");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_EXTENSION_LEVELS,
+      showPrices: showPrices ?? true,
+      showPercentages: showPercentages ?? true,
+      extendLines: extendLines ?? false
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibExtension.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibExtensionPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const pA = this.anchorToPixel(this._anchors[0], viewport);
+    const pB = this.anchorToPixel(this._anchors[1], viewport);
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pA || !pB || !pC) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_EXTENSION_LEVELS;
+    const priceA = this._anchors[0].price;
+    const priceB = this._anchors[1].price;
+    const priceC = this._anchors[2].price;
+    const range = priceB - priceA;
+    for (const level of levels) {
+      const price = priceC + range * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      const startX = this._fibOptions.extendLines ? 0 : pC.x;
+      const endX = this._fibOptions.extendLines ? viewport.width : viewport.width;
+      geometries.push({
+        type: "line",
+        start: { x: startX, y: y2 },
+        end: { x: endX, y: y2 }
+      });
+    }
+    return geometries;
+  }
+  /**
+   * Get price at a specific extension level
+   */
+  getPriceAtLevel(level) {
+    if (!this.isValid()) return 0;
+    const priceA = this._anchors[0].price;
+    const priceB = this._anchors[1].price;
+    const priceC = this._anchors[2].price;
+    const range = priceB - priceA;
+    return priceC + range * level;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pC) return false;
+    const levels = this._fibOptions.levels ?? FIB_EXTENSION_LEVELS;
+    const priceA = this._anchors[0].price;
+    const priceB = this._anchors[1].price;
+    const priceC = this._anchors[2].price;
+    const range = priceB - priceA;
+    for (const level of levels) {
+      const price = priceC + range * level;
+      const y2 = viewport.priceScale.priceToCoordinate(price);
+      if (y2 === null) continue;
+      if (Math.abs(point.y - y2) <= _FibExtension.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibExtension(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, pointA, pointB, pointC, style, options) {
+    return new _FibExtension(id, [pointA, pointB, pointC], style, options);
+  }
+};
+__publicField(_FibExtension, "REQUIRED_ANCHORS", 3);
+__publicField(_FibExtension, "HIT_THRESHOLD", 5);
+let FibExtension = _FibExtension;
+class FibChannelPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibChannelPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibChannelPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p3 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_CHANNEL_LEVELS;
+    const offset = this._drawing.calculateOffset(p1, p2, p3);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      for (let i = 0; i < levels.length - 1; i++) {
+        const level1 = levels[i];
+        const level2 = levels[i + 1];
+        const start1 = { x: p1.x + offset.x * level1, y: p1.y + offset.y * level1 };
+        const end1 = { x: p2.x + offset.x * level1, y: p2.y + offset.y * level1 };
+        const start2 = { x: p1.x + offset.x * level2, y: p1.y + offset.y * level2 };
+        const end2 = { x: p2.x + offset.x * level2, y: p2.y + offset.y * level2 };
+        ctx.beginPath();
+        ctx.moveTo(start1.x * pixelRatio, start1.y * pixelRatio);
+        ctx.lineTo(end1.x * pixelRatio, end1.y * pixelRatio);
+        ctx.lineTo(end2.x * pixelRatio, end2.y * pixelRatio);
+        ctx.lineTo(start2.x * pixelRatio, start2.y * pixelRatio);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    for (const level of levels) {
+      const offsetX = offset.x * level;
+      const offsetY = offset.y * level;
+      let start = { x: p1.x + offsetX, y: p1.y + offsetY };
+      let end = { x: p2.x + offsetX, y: p2.y + offsetY };
+      if (options.extendLines) {
+        const extended = extendLineToViewport(start, end, viewport.width, viewport.height, true, true);
+        start = extended.start;
+        end = extended.end;
+      }
+      const isMainLevel = level === 0 || level === 0.5 || level === 1 || level === 0.618;
+      ctx.globalAlpha = isMainLevel ? 1 : 0.6;
+      drawLine(ctx, start, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showPercentages) {
+        const labelX = end.x + 5;
+        const labelY = end.y;
+        const text = `${(level * 100).toFixed(1)}%`;
+        drawText(ctx, text, { x: labelX, y: labelY }, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_CHANNEL_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618];
+const _FibChannel = class _FibChannel extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showPrices, showPercentages, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-channel");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_CHANNEL_LEVELS,
+      showPrices: showPrices ?? true,
+      showPercentages: showPercentages ?? true,
+      extendLines: extendLines ?? false,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibChannel.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibChannelPaneView(this)];
+  }
+  /**
+   * Calculate the perpendicular offset from baseline to p3
+   */
+  calculateOffset(p1, p2, p3) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len === 0) return { x: 0, y: p3.y - p1.y };
+    const nx = -dy / len;
+    const ny = dx / len;
+    const vx = p3.x - p1.x;
+    const vy = p3.y - p1.y;
+    const dist = vx * nx + vy * ny;
+    return { x: nx * dist, y: ny * dist };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_CHANNEL_LEVELS;
+    const offset = this.calculateOffset(p1, p2, p3);
+    for (const level of levels) {
+      const offsetX = offset.x * level;
+      const offsetY = offset.y * level;
+      const start = { x: p1.x + offsetX, y: p1.y + offsetY };
+      const end = { x: p2.x + offsetX, y: p2.y + offsetY };
+      geometries.push({
+        type: "line",
+        start,
+        end,
+        extendLeft: this._fibOptions.extendLines,
+        extendRight: this._fibOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    const levels = this._fibOptions.levels ?? FIB_CHANNEL_LEVELS;
+    const offset = this.calculateOffset(p1, p2, p3);
+    for (const level of levels) {
+      const offsetX = offset.x * level;
+      const offsetY = offset.y * level;
+      const start = { x: p1.x + offsetX, y: p1.y + offsetY };
+      const end = { x: p2.x + offsetX, y: p2.y + offsetY };
+      if (distanceToLineSegment(point, start, end) <= _FibChannel.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibChannel(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, start, end, width, style, options) {
+    return new _FibChannel(id, [start, end, width], style, options);
+  }
+};
+__publicField(_FibChannel, "REQUIRED_ANCHORS", 3);
+__publicField(_FibChannel, "HIT_THRESHOLD", 5);
+let FibChannel = _FibChannel;
+class FibTimeZonePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibTimeZonePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibTimeZonePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const intervals = options.intervals ?? FIB_TIME_INTERVALS;
+    const unitWidth = p2.x - p1.x;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      for (let i = 0; i < intervals.length - 1; i++) {
+        const x1 = p1.x + unitWidth * intervals[i];
+        const x2 = p1.x + unitWidth * intervals[i + 1];
+        if (i % 2 === 0) {
+          ctx.fillRect(
+            x1 * pixelRatio,
+            0,
+            (x2 - x1) * pixelRatio,
+            viewport.height * pixelRatio
+          );
+        }
+      }
+    }
+    for (let i = 0; i < intervals.length; i++) {
+      const interval = intervals[i];
+      const x2 = p1.x + unitWidth * interval;
+      if (x2 < 0 || x2 > viewport.width) continue;
+      const start = { x: x2, y: 0 };
+      const end = { x: x2, y: viewport.height };
+      const isFibNumber = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89].includes(interval);
+      ctx.globalAlpha = isFibNumber ? 1 : 0.5;
+      drawLine(ctx, start, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const text = String(interval);
+        drawText(ctx, text, { x: x2 + 3, y: 15 }, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_TIME_INTERVALS = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
+const _FibTimeZone = class _FibTimeZone extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { intervals, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-time-zone");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      intervals: intervals ?? FIB_TIME_INTERVALS,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibTimeZone.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibTimeZonePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const intervals = this._fibOptions.intervals ?? FIB_TIME_INTERVALS;
+    const unitWidth = p2.x - p1.x;
+    for (const interval of intervals) {
+      const x2 = p1.x + unitWidth * interval;
+      geometries.push({
+        type: "line",
+        start: { x: x2, y: 0 },
+        end: { x: x2, y: viewport.height }
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const intervals = this._fibOptions.intervals ?? FIB_TIME_INTERVALS;
+    const unitWidth = p2.x - p1.x;
+    for (const interval of intervals) {
+      const x2 = p1.x + unitWidth * interval;
+      if (Math.abs(point.x - x2) <= _FibTimeZone.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibTimeZone(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _FibTimeZone(id, [start, end], style, options);
+  }
+};
+__publicField(_FibTimeZone, "REQUIRED_ANCHORS", 2);
+__publicField(_FibTimeZone, "HIT_THRESHOLD", 5);
+let FibTimeZone = _FibTimeZone;
+class FibSpeedFanPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibSpeedFanPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibSpeedFanPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const ratios = options.ratios ?? FIB_SPEED_RATIOS;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      const sortedRatios = [...ratios].sort((a2, b2) => a2 - b2);
+      for (let i = 0; i < sortedRatios.length - 1; i++) {
+        const end1 = this._drawing.getFanLineEnd(p1, p2, sortedRatios[i], viewport.width);
+        const end2 = this._drawing.getFanLineEnd(p1, p2, sortedRatios[i + 1], viewport.width);
+        ctx.beginPath();
+        ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+        ctx.lineTo(end1.x * pixelRatio, end1.y * pixelRatio);
+        ctx.lineTo(end2.x * pixelRatio, end2.y * pixelRatio);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    for (const ratio of ratios) {
+      let end = this._drawing.getFanLineEnd(p1, p2, ratio, viewport.width);
+      if (options.extendLines) {
+        const extended = extendLineToViewport(p1, end, viewport.width, viewport.height, false, true);
+        end = extended.end;
+      }
+      const isMainRatio = ratio === 0.382 || ratio === 0.5 || ratio === 0.618 || ratio === 1;
+      ctx.globalAlpha = isMainRatio ? 1 : 0.6;
+      drawLine(ctx, p1, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const labelPos = {
+          x: (p1.x + end.x) / 2,
+          y: (p1.y + end.y) / 2
+        };
+        const text = ratio === 1 ? "1:1" : `${ratio}`;
+        drawText(ctx, text, labelPos, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    drawLine(ctx, p1, p2, pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_SPEED_RATIOS = [0.25, 0.382, 0.5, 0.618, 0.75, 1, 1.618, 2, 4];
+const _FibSpeedFan = class _FibSpeedFan extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { ratios, showLabels, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-speed-fan");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      ratios: ratios ?? FIB_SPEED_RATIOS,
+      showLabels: showLabels ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibSpeedFan.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibSpeedFanPaneView(this)];
+  }
+  /**
+   * Calculate fan line endpoint for a given ratio
+   */
+  getFanLineEnd(p1, p2, ratio, viewportWidth) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const adjustedDy = dy * ratio;
+    const extendFactor = (viewportWidth - p1.x) / Math.max(1, dx);
+    return {
+      x: p1.x + dx * extendFactor,
+      y: p1.y + adjustedDy * extendFactor
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const ratios = this._fibOptions.ratios ?? FIB_SPEED_RATIOS;
+    for (const ratio of ratios) {
+      const end = this.getFanLineEnd(p1, p2, ratio, viewport.width);
+      geometries.push({
+        type: "line",
+        start: p1,
+        end,
+        extendRight: this._fibOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const ratios = this._fibOptions.ratios ?? FIB_SPEED_RATIOS;
+    for (const ratio of ratios) {
+      const end = this.getFanLineEnd(p1, p2, ratio, viewport.width);
+      if (distanceToLineSegment(point, p1, end) <= _FibSpeedFan.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibSpeedFan(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _FibSpeedFan(id, [start, end], style, options);
+  }
+};
+__publicField(_FibSpeedFan, "REQUIRED_ANCHORS", 2);
+__publicField(_FibSpeedFan, "HIT_THRESHOLD", 5);
+let FibSpeedFan = _FibSpeedFan;
+class FibTimeExtensionPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibTimeExtensionPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibTimeExtensionPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p3 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_TIME_EXTENSION_LEVELS;
+    const baseTimeWidth = p2.x - p1.x;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      for (let i = 0; i < levels.length - 1; i++) {
+        const x1 = p3.x + baseTimeWidth * levels[i];
+        const x2 = p3.x + baseTimeWidth * levels[i + 1];
+        if (i % 2 === 0) {
+          ctx.fillRect(
+            x1 * pixelRatio,
+            0,
+            (x2 - x1) * pixelRatio,
+            viewport.height * pixelRatio
+          );
+        }
+      }
+    }
+    for (const level of levels) {
+      const x2 = p3.x + baseTimeWidth * level;
+      if (x2 < 0 || x2 > viewport.width) continue;
+      const start = { x: x2, y: 0 };
+      const end = { x: x2, y: viewport.height };
+      const isMainLevel = level === 0 || level === 0.5 || level === 1 || level === 1.618;
+      ctx.globalAlpha = isMainLevel ? 1 : 0.6;
+      drawLine(ctx, start, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const text = `${(level * 100).toFixed(1)}%`;
+        drawText(ctx, text, { x: x2 + 3, y: 15 }, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p1, p2, pixelRatio);
+    drawLine(ctx, p2, p3, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_TIME_EXTENSION_LEVELS = [0, 0.382, 0.5, 0.618, 1, 1.618, 2, 2.618, 4.236];
+const _FibTimeExtension = class _FibTimeExtension extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-time-extension");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_TIME_EXTENSION_LEVELS,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibTimeExtension.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibTimeExtensionPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_TIME_EXTENSION_LEVELS;
+    const baseTimeWidth = p2.x - p1.x;
+    for (const level of levels) {
+      const x2 = p3.x + baseTimeWidth * level;
+      geometries.push({
+        type: "line",
+        start: { x: x2, y: 0 },
+        end: { x: x2, y: viewport.height }
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    const levels = this._fibOptions.levels ?? FIB_TIME_EXTENSION_LEVELS;
+    const baseTimeWidth = p2.x - p1.x;
+    for (const level of levels) {
+      const x2 = p3.x + baseTimeWidth * level;
+      if (Math.abs(point.x - x2) <= _FibTimeExtension.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibTimeExtension(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, start, end, extension, style, options) {
+    return new _FibTimeExtension(id, [start, end, extension], style, options);
+  }
+};
+__publicField(_FibTimeExtension, "REQUIRED_ANCHORS", 3);
+__publicField(_FibTimeExtension, "HIT_THRESHOLD", 5);
+let FibTimeExtension = _FibTimeExtension;
+class FibCirclesPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibCirclesPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibCirclesPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_CIRCLE_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const sortedLevels = [...levels].sort((a2, b2) => b2 - a2);
+    for (const level of sortedLevels) {
+      const radius = baseRadius * level;
+      if (options.filled && this._drawing.style.fillColor) {
+        ctx.fillStyle = this._drawing.style.fillColor;
+        ctx.beginPath();
+        ctx.arc(p1.x * pixelRatio, p1.y * pixelRatio, radius * pixelRatio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const isMainLevel = level === 0.382 || level === 0.5 || level === 0.618 || level === 1;
+      ctx.globalAlpha = isMainLevel ? 1 : 0.6;
+      ctx.beginPath();
+      ctx.arc(p1.x * pixelRatio, p1.y * pixelRatio, radius * pixelRatio, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const text = `${(level * 100).toFixed(1)}%`;
+        const labelPos = { x: p1.x + radius, y: p1.y };
+        drawText(ctx, text, labelPos, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath();
+    ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+    ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_CIRCLE_LEVELS = [0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618];
+const _FibCircles = class _FibCircles extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-circles");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_CIRCLE_LEVELS,
+      showLabels: showLabels ?? true,
+      filled: filled ?? false
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibCircles.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibCirclesPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_CIRCLE_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    for (const level of levels) {
+      const radius = baseRadius * level;
+      geometries.push({
+        type: "arc",
+        center: p1,
+        radius,
+        startAngle: 0,
+        endAngle: Math.PI * 2
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const levels = this._fibOptions.levels ?? FIB_CIRCLE_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    const distFromCenter = distanceBetweenPoints(point, p1);
+    for (const level of levels) {
+      const radius = baseRadius * level;
+      if (Math.abs(distFromCenter - radius) <= _FibCircles.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibCircles(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, center, radiusPoint, style, options) {
+    return new _FibCircles(id, [center, radiusPoint], style, options);
+  }
+};
+__publicField(_FibCircles, "REQUIRED_ANCHORS", 2);
+__publicField(_FibCircles, "HIT_THRESHOLD", 5);
+let FibCircles = _FibCircles;
+class FibSpiralPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibSpiralPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibSpiralPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const startRadius = distanceBetweenPoints(p1, p2) / GOLDEN_RATIO;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const spiralPoints = this._drawing.getSpiralPoints(
+      p1,
+      startRadius,
+      options.rotations ?? 4,
+      options.clockwise ?? true
+    );
+    if (options.showSquares) {
+      this.drawFibSquares(ctx, p1, startRadius, options.clockwise ?? true, pixelRatio);
+    }
+    if (spiralPoints.length > 1) {
+      ctx.beginPath();
+      ctx.moveTo(spiralPoints[0].x * pixelRatio, spiralPoints[0].y * pixelRatio);
+      for (let i = 1; i < spiralPoints.length; i++) {
+        ctx.lineTo(spiralPoints[i].x * pixelRatio, spiralPoints[i].y * pixelRatio);
+      }
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath();
+    ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+    ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  drawFibSquares(ctx, center, startSize, _clockwise, pixelRatio) {
+    ctx.globalAlpha = 0.3;
+    const fibSizes = [1, 1, 2, 3, 5, 8];
+    let x2 = center.x;
+    let y2 = center.y;
+    const scale = startSize / 8;
+    for (let i = 0; i < fibSizes.length; i++) {
+      const size2 = fibSizes[i] * scale;
+      ctx.strokeRect(
+        x2 * pixelRatio,
+        y2 * pixelRatio,
+        size2 * pixelRatio,
+        size2 * pixelRatio
+      );
+      if (i % 4 === 0) x2 += size2;
+      else if (i % 4 === 1) y2 += size2;
+      else if (i % 4 === 2) x2 -= size2;
+      else y2 -= size2;
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+const GOLDEN_RATIO = 1.618033988749895;
+const _FibSpiral = class _FibSpiral extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { rotations, clockwise, showSquares, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-spiral");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      rotations: rotations ?? 4,
+      clockwise: clockwise ?? true,
+      showSquares: showSquares ?? false
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibSpiral.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibSpiralPaneView(this)];
+  }
+  /**
+   * Generate points along the golden spiral
+   */
+  getSpiralPoints(center, startRadius, rotations, clockwise) {
+    const points = [];
+    const segments = rotations * 90;
+    const b2 = Math.log(GOLDEN_RATIO) / (Math.PI / 2);
+    for (let i = 0; i <= segments; i++) {
+      const theta = i / segments * rotations * Math.PI * 2;
+      const r2 = startRadius * Math.exp(b2 * theta);
+      const angle = clockwise ? -theta : theta;
+      points.push({
+        x: center.x + r2 * Math.cos(angle),
+        y: center.y + r2 * Math.sin(angle)
+      });
+    }
+    return points;
+  }
+  computeGeometry(_viewport) {
+    return [];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const startRadius = distanceBetweenPoints(p1, p2) / GOLDEN_RATIO;
+    const spiralPoints = this.getSpiralPoints(
+      p1,
+      startRadius,
+      this._fibOptions.rotations ?? 4,
+      this._fibOptions.clockwise ?? true
+    );
+    for (let i = 0; i < spiralPoints.length - 1; i++) {
+      const segStart = spiralPoints[i];
+      const segEnd = spiralPoints[i + 1];
+      const dx = segEnd.x - segStart.x;
+      const dy = segEnd.y - segStart.y;
+      const len = Math.sqrt(dx * dx + dy * dy);
+      if (len === 0) continue;
+      const t = Math.max(0, Math.min(
+        1,
+        ((point.x - segStart.x) * dx + (point.y - segStart.y) * dy) / (len * len)
+      ));
+      const projX = segStart.x + t * dx;
+      const projY = segStart.y + t * dy;
+      const dist = Math.sqrt((point.x - projX) ** 2 + (point.y - projY) ** 2);
+      if (dist <= _FibSpiral.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibSpiral(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, center, sizeRef, style, options) {
+    return new _FibSpiral(id, [center, sizeRef], style, options);
+  }
+};
+__publicField(_FibSpiral, "REQUIRED_ANCHORS", 2);
+__publicField(_FibSpiral, "HIT_THRESHOLD", 8);
+let FibSpiral = _FibSpiral;
+class FibArcsPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibArcsPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibArcsPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_ARC_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+    const startAngle = options.fullCircle ? 0 : angle - Math.PI / 2;
+    const endAngle = options.fullCircle ? Math.PI * 2 : angle + Math.PI / 2;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    for (const level of levels) {
+      const radius = baseRadius * level;
+      const isMainLevel = level === 0.382 || level === 0.5 || level === 0.618 || level === 1;
+      ctx.globalAlpha = isMainLevel ? 1 : 0.6;
+      ctx.beginPath();
+      ctx.arc(
+        p1.x * pixelRatio,
+        p1.y * pixelRatio,
+        radius * pixelRatio,
+        startAngle,
+        endAngle
+      );
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const labelAngle = (startAngle + endAngle) / 2;
+        const labelPos = {
+          x: p1.x + radius * Math.cos(labelAngle),
+          y: p1.y + radius * Math.sin(labelAngle)
+        };
+        const text = `${(level * 100).toFixed(1)}%`;
+        drawText(ctx, text, labelPos, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_ARC_LEVELS = [0.236, 0.382, 0.5, 0.618, 0.786, 1];
+const _FibArcs = class _FibArcs extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showLabels, fullCircle, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-arcs");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_ARC_LEVELS,
+      showLabels: showLabels ?? true,
+      fullCircle: fullCircle ?? false
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibArcs.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibArcsPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_ARC_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+    const startAngle = this._fibOptions.fullCircle ? 0 : angle - Math.PI / 2;
+    const endAngle = this._fibOptions.fullCircle ? Math.PI * 2 : angle + Math.PI / 2;
+    for (const level of levels) {
+      const radius = baseRadius * level;
+      geometries.push({
+        type: "arc",
+        center: p1,
+        radius,
+        startAngle,
+        endAngle
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const levels = this._fibOptions.levels ?? FIB_ARC_LEVELS;
+    const baseRadius = distanceBetweenPoints(p1, p2);
+    const distFromCenter = distanceBetweenPoints(point, p1);
+    for (const level of levels) {
+      const radius = baseRadius * level;
+      if (Math.abs(distFromCenter - radius) <= _FibArcs.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibArcs(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, pivot, extent, style, options) {
+    return new _FibArcs(id, [pivot, extent], style, options);
+  }
+};
+__publicField(_FibArcs, "REQUIRED_ANCHORS", 2);
+__publicField(_FibArcs, "HIT_THRESHOLD", 5);
+let FibArcs = _FibArcs;
+class FibWedgePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FibWedgePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FibWedgePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const apex = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!apex || !p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? FIB_WEDGE_LEVELS;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(apex.x * pixelRatio, apex.y * pixelRatio);
+      ctx.lineTo(p1.x * pixelRatio, p1.y * pixelRatio);
+      ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    drawLine(ctx, apex, p1, pixelRatio);
+    drawLine(ctx, apex, p2, pixelRatio);
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const end = this._drawing.getWedgeLineEnd(apex, p1, p2, level);
+      const isMainLevel = level === 0.382 || level === 0.5 || level === 0.618;
+      ctx.globalAlpha = isMainLevel ? 0.8 : 0.5;
+      drawLine(ctx, apex, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const labelPos = {
+          x: (apex.x + end.x) / 2,
+          y: (apex.y + end.y) / 2
+        };
+        const text = `${(level * 100).toFixed(1)}%`;
+        drawText(ctx, text, labelPos, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const FIB_WEDGE_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
+const _FibWedge = class _FibWedge extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "fib-wedge");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? FIB_WEDGE_LEVELS,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _FibWedge.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FibWedgePaneView(this)];
+  }
+  /**
+   * Get the endpoint for a wedge line at a given level
+   */
+  getWedgeLineEnd(_apex, p1, p2, level) {
+    return {
+      x: p1.x + (p2.x - p1.x) * level,
+      y: p1.y + (p2.y - p1.y) * level
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const apex = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!apex || !p1 || !p2) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? FIB_WEDGE_LEVELS;
+    geometries.push({
+      type: "line",
+      start: apex,
+      end: p1
+    });
+    geometries.push({
+      type: "line",
+      start: apex,
+      end: p2
+    });
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const end = this.getWedgeLineEnd(apex, p1, p2, level);
+      geometries.push({
+        type: "line",
+        start: apex,
+        end
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const apex = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!apex || !p1 || !p2) return false;
+    if (distanceToLineSegment(point, apex, p1) <= _FibWedge.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, apex, p2) <= _FibWedge.HIT_THRESHOLD) return true;
+    const levels = this._fibOptions.levels ?? FIB_WEDGE_LEVELS;
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const end = this.getWedgeLineEnd(apex, p1, p2, level);
+      if (distanceToLineSegment(point, apex, end) <= _FibWedge.HIT_THRESHOLD) return true;
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _FibWedge(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, apex, boundary1, boundary2, style, options) {
+    return new _FibWedge(id, [apex, boundary1, boundary2], style, options);
+  }
+};
+__publicField(_FibWedge, "REQUIRED_ANCHORS", 3);
+__publicField(_FibWedge, "HIT_THRESHOLD", 5);
+let FibWedge = _FibWedge;
+class PitchfanPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PitchfanPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PitchfanPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return;
+    const options = this._drawing.fibOptions;
+    const levels = options.levels ?? PITCHFAN_LEVELS;
+    const mid = midpoint(p1, p2);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      const sortedLevels = [...levels].sort((a2, b2) => a2 - b2);
+      for (let i = 0; i < sortedLevels.length - 1; i++) {
+        const end1 = this._drawing.getFanLineEnd(p0, p1, p2, sortedLevels[i]);
+        const end2 = this._drawing.getFanLineEnd(p0, p1, p2, sortedLevels[i + 1]);
+        ctx.beginPath();
+        ctx.moveTo(p0.x * pixelRatio, p0.y * pixelRatio);
+        ctx.lineTo(end1.x * pixelRatio, end1.y * pixelRatio);
+        ctx.lineTo(end2.x * pixelRatio, end2.y * pixelRatio);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    let medianEnd = { x: p0.x + dx * 3, y: p0.y + dy * 3 };
+    if (options.extendLines) {
+      const extended = extendLineToViewport(p0, medianEnd, viewport.width, viewport.height, false, true);
+      medianEnd = extended.end;
+    }
+    drawDashedLine(ctx, p0, medianEnd, [5, 5], pixelRatio);
+    for (const level of levels) {
+      let end = this._drawing.getFanLineEnd(p0, p1, p2, level);
+      if (options.extendLines) {
+        const extended = extendLineToViewport(p0, end, viewport.width, viewport.height, false, true);
+        end = extended.end;
+      }
+      const isMainLevel = level === 0.382 || level === 0.5 || level === 0.618;
+      ctx.globalAlpha = isMainLevel ? 1 : 0.6;
+      drawLine(ctx, p0, end, pixelRatio);
+      ctx.globalAlpha = 1;
+      if (options.showLabels) {
+        const labelPos = {
+          x: (p0.x + end.x) / 2,
+          y: (p0.y + end.y) / 2
+        };
+        const text = `${(level * 100).toFixed(1)}%`;
+        drawText(ctx, text, labelPos, "10px sans-serif", this._drawing.style.lineColor || "#fff", "left", "middle", pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p0, p1, pixelRatio);
+    drawLine(ctx, p0, p2, pixelRatio);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const PITCHFAN_LEVELS = [0.236, 0.382, 0.5, 0.618, 0.786, 1];
+const _Pitchfan = class _Pitchfan extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { levels, showLabels, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "pitchfan");
+    __publicField(this, "_fibOptions");
+    this._fibOptions = {
+      ...this._options,
+      levels: levels ?? PITCHFAN_LEVELS,
+      showLabels: showLabels ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get fibOptions() {
+    return this._fibOptions;
+  }
+  setFibOptions(options) {
+    this._fibOptions = { ...this._fibOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Pitchfan.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PitchfanPaneView(this)];
+  }
+  /**
+   * Get the fan line endpoint for a given level
+   */
+  getFanLineEnd(pivot, p1, p2, level) {
+    const targetPoint = {
+      x: p1.x + (p2.x - p1.x) * level,
+      y: p1.y + (p2.y - p1.y) * level
+    };
+    const dx = targetPoint.x - pivot.x;
+    const dy = targetPoint.y - pivot.y;
+    return {
+      x: pivot.x + dx * 3,
+      y: pivot.y + dy * 3
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return [];
+    const geometries = [];
+    const levels = this._fibOptions.levels ?? PITCHFAN_LEVELS;
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    const medianEnd = { x: p0.x + dx * 3, y: p0.y + dy * 3 };
+    geometries.push({
+      type: "line",
+      start: p0,
+      end: medianEnd,
+      extendRight: this._fibOptions.extendLines
+    });
+    for (const level of levels) {
+      const end = this.getFanLineEnd(p0, p1, p2, level);
+      geometries.push({
+        type: "line",
+        start: p0,
+        end,
+        extendRight: this._fibOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return false;
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    const medianEnd = { x: p0.x + dx * 3, y: p0.y + dy * 3 };
+    if (distanceToLineSegment(point, p0, medianEnd) <= _Pitchfan.HIT_THRESHOLD) return true;
+    const levels = this._fibOptions.levels ?? PITCHFAN_LEVELS;
+    for (const level of levels) {
+      const end = this.getFanLineEnd(p0, p1, p2, level);
+      if (distanceToLineSegment(point, p0, end) <= _Pitchfan.HIT_THRESHOLD) return true;
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _Pitchfan(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._fibOptions }
+    );
+  }
+  static create(id, pivot, swing1, swing2, style, options) {
+    return new _Pitchfan(id, [pivot, swing1, swing2], style, options);
+  }
+};
+__publicField(_Pitchfan, "REQUIRED_ANCHORS", 3);
+__publicField(_Pitchfan, "HIT_THRESHOLD", 5);
+let Pitchfan = _Pitchfan;
+class AndrewsPitchforkPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new AndrewsPitchforkPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class AndrewsPitchforkPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return;
+    const options = this._drawing.pitchforkOptions;
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const medianEnd = { x: p0.x + dx * 3, y: p0.y + dy * 3 };
+    const p1End = { x: p1.x + dx * 3, y: p1.y + dy * 3 };
+    const p2End = { x: p2.x + dx * 3, y: p2.y + dy * 3 };
+    let drawMedianEnd = medianEnd;
+    let drawP1End = p1End;
+    let drawP2End = p2End;
+    if (options.extendLines) {
+      const extMedian = extendLineToViewport(p0, medianEnd, viewport.width, viewport.height, false, true);
+      const extP1 = extendLineToViewport(p1, p1End, viewport.width, viewport.height, false, true);
+      const extP2 = extendLineToViewport(p2, p2End, viewport.width, viewport.height, false, true);
+      drawMedianEnd = extMedian.end;
+      drawP1End = extP1.end;
+      drawP2End = extP2.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+      ctx.lineTo(drawP1End.x * pixelRatio, drawP1End.y * pixelRatio);
+      ctx.lineTo(drawP2End.x * pixelRatio, drawP2End.y * pixelRatio);
+      ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (options.showMedianLine) {
+      drawDashedLine(ctx, p0, drawMedianEnd, [5, 5], pixelRatio);
+    }
+    if (options.showOuterLines) {
+      drawLine(ctx, p1, drawP1End, pixelRatio);
+      drawLine(ctx, p2, drawP2End, pixelRatio);
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p0, p1, pixelRatio);
+    drawLine(ctx, p0, p2, pixelRatio);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _AndrewsPitchfork = class _AndrewsPitchfork extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showMedianLine, showOuterLines, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "andrews-pitchfork");
+    __publicField(this, "_pitchforkOptions");
+    this._pitchforkOptions = {
+      ...this._options,
+      showMedianLine: showMedianLine ?? true,
+      showOuterLines: showOuterLines ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get pitchforkOptions() {
+    return this._pitchforkOptions;
+  }
+  setPitchforkOptions(options) {
+    this._pitchforkOptions = { ...this._pitchforkOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _AndrewsPitchfork.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new AndrewsPitchforkPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return [];
+    const geometries = [];
+    const mid = midpoint(p1, p2);
+    if (this._pitchforkOptions.showMedianLine) {
+      geometries.push({
+        type: "line",
+        start: p0,
+        end: mid,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    if (this._pitchforkOptions.showOuterLines) {
+      const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p1,
+        end: p1End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+      const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p2,
+        end: p2End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return false;
+    const mid = midpoint(p1, p2);
+    if (distanceToLineSegment(point, p0, mid) <= _AndrewsPitchfork.HIT_THRESHOLD) return true;
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+    const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+    if (distanceToLineSegment(point, p1, p1End) <= _AndrewsPitchfork.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p2, p2End) <= _AndrewsPitchfork.HIT_THRESHOLD) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _AndrewsPitchfork(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pitchforkOptions }
+    );
+  }
+  static create(id, pivot, swing1, swing2, style, options) {
+    return new _AndrewsPitchfork(id, [pivot, swing1, swing2], style, options);
+  }
+};
+__publicField(_AndrewsPitchfork, "REQUIRED_ANCHORS", 3);
+__publicField(_AndrewsPitchfork, "HIT_THRESHOLD", 5);
+let AndrewsPitchfork = _AndrewsPitchfork;
+class SchiffPitchforkPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new SchiffPitchforkPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class SchiffPitchforkPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return;
+    const options = this._drawing.pitchforkOptions;
+    const schiffPivot = this._drawing.getSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - schiffPivot.x;
+    const dy = mid.y - schiffPivot.y;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const medianEnd = { x: schiffPivot.x + dx * 3, y: schiffPivot.y + dy * 3 };
+    const p1End = { x: p1.x + dx * 3, y: p1.y + dy * 3 };
+    const p2End = { x: p2.x + dx * 3, y: p2.y + dy * 3 };
+    let drawMedianEnd = medianEnd;
+    let drawP1End = p1End;
+    let drawP2End = p2End;
+    if (options.extendLines) {
+      const extMedian = extendLineToViewport(schiffPivot, medianEnd, viewport.width, viewport.height, false, true);
+      const extP1 = extendLineToViewport(p1, p1End, viewport.width, viewport.height, false, true);
+      const extP2 = extendLineToViewport(p2, p2End, viewport.width, viewport.height, false, true);
+      drawMedianEnd = extMedian.end;
+      drawP1End = extP1.end;
+      drawP2End = extP2.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+      ctx.lineTo(drawP1End.x * pixelRatio, drawP1End.y * pixelRatio);
+      ctx.lineTo(drawP2End.x * pixelRatio, drawP2End.y * pixelRatio);
+      ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (options.showMedianLine) {
+      drawDashedLine(ctx, schiffPivot, drawMedianEnd, [5, 5], pixelRatio);
+    }
+    if (options.showOuterLines) {
+      drawLine(ctx, p1, drawP1End, pixelRatio);
+      drawLine(ctx, p2, drawP2End, pixelRatio);
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p0, p1, pixelRatio);
+    drawLine(ctx, p0, p2, pixelRatio);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _SchiffPitchfork = class _SchiffPitchfork extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showMedianLine, showOuterLines, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "schiff-pitchfork");
+    __publicField(this, "_pitchforkOptions");
+    this._pitchforkOptions = {
+      ...this._options,
+      showMedianLine: showMedianLine ?? true,
+      showOuterLines: showOuterLines ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get pitchforkOptions() {
+    return this._pitchforkOptions;
+  }
+  setPitchforkOptions(options) {
+    this._pitchforkOptions = { ...this._pitchforkOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _SchiffPitchfork.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new SchiffPitchforkPaneView(this)];
+  }
+  /**
+   * Calculate the Schiff pivot point (midpoint between p0 and p1)
+   */
+  getSchiffPivot(p0, p1) {
+    return midpoint(p0, p1);
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return [];
+    const geometries = [];
+    const schiffPivot = this.getSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    if (this._pitchforkOptions.showMedianLine) {
+      geometries.push({
+        type: "line",
+        start: schiffPivot,
+        end: mid,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    const dx = mid.x - schiffPivot.x;
+    const dy = mid.y - schiffPivot.y;
+    if (this._pitchforkOptions.showOuterLines) {
+      const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p1,
+        end: p1End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+      const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p2,
+        end: p2End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return false;
+    const schiffPivot = this.getSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    if (distanceToLineSegment(point, schiffPivot, mid) <= _SchiffPitchfork.HIT_THRESHOLD) return true;
+    const dx = mid.x - schiffPivot.x;
+    const dy = mid.y - schiffPivot.y;
+    const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+    const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+    if (distanceToLineSegment(point, p1, p1End) <= _SchiffPitchfork.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p2, p2End) <= _SchiffPitchfork.HIT_THRESHOLD) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _SchiffPitchfork(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pitchforkOptions }
+    );
+  }
+  static create(id, pivot, swing1, swing2, style, options) {
+    return new _SchiffPitchfork(id, [pivot, swing1, swing2], style, options);
+  }
+};
+__publicField(_SchiffPitchfork, "REQUIRED_ANCHORS", 3);
+__publicField(_SchiffPitchfork, "HIT_THRESHOLD", 5);
+let SchiffPitchfork = _SchiffPitchfork;
+class ModifiedSchiffPitchforkPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ModifiedSchiffPitchforkPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ModifiedSchiffPitchforkPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return;
+    const options = this._drawing.pitchforkOptions;
+    const modifiedPivot = this._drawing.getModifiedSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - modifiedPivot.x;
+    const dy = mid.y - modifiedPivot.y;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const medianEnd = { x: modifiedPivot.x + dx * 3, y: modifiedPivot.y + dy * 3 };
+    const p1End = { x: p1.x + dx * 3, y: p1.y + dy * 3 };
+    const p2End = { x: p2.x + dx * 3, y: p2.y + dy * 3 };
+    let drawMedianEnd = medianEnd;
+    let drawP1End = p1End;
+    let drawP2End = p2End;
+    if (options.extendLines) {
+      const extMedian = extendLineToViewport(modifiedPivot, medianEnd, viewport.width, viewport.height, false, true);
+      const extP1 = extendLineToViewport(p1, p1End, viewport.width, viewport.height, false, true);
+      const extP2 = extendLineToViewport(p2, p2End, viewport.width, viewport.height, false, true);
+      drawMedianEnd = extMedian.end;
+      drawP1End = extP1.end;
+      drawP2End = extP2.end;
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+      ctx.lineTo(drawP1End.x * pixelRatio, drawP1End.y * pixelRatio);
+      ctx.lineTo(drawP2End.x * pixelRatio, drawP2End.y * pixelRatio);
+      ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (options.showMedianLine) {
+      drawDashedLine(ctx, modifiedPivot, drawMedianEnd, [5, 5], pixelRatio);
+    }
+    if (options.showOuterLines) {
+      drawLine(ctx, p1, drawP1End, pixelRatio);
+      drawLine(ctx, p2, drawP2End, pixelRatio);
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p0, p1, pixelRatio);
+    drawLine(ctx, p0, p2, pixelRatio);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _ModifiedSchiffPitchfork = class _ModifiedSchiffPitchfork extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showMedianLine, showOuterLines, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "modified-schiff-pitchfork");
+    __publicField(this, "_pitchforkOptions");
+    this._pitchforkOptions = {
+      ...this._options,
+      showMedianLine: showMedianLine ?? true,
+      showOuterLines: showOuterLines ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get pitchforkOptions() {
+    return this._pitchforkOptions;
+  }
+  setPitchforkOptions(options) {
+    this._pitchforkOptions = { ...this._pitchforkOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ModifiedSchiffPitchfork.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ModifiedSchiffPitchforkPaneView(this)];
+  }
+  /**
+   * Calculate the Modified Schiff pivot point.
+   * It's the midpoint between p0 and a point directly below/above p0 at p1's y-level.
+   */
+  getModifiedSchiffPivot(p0, p1) {
+    const verticalPoint = { x: p0.x, y: p1.y };
+    return midpoint(p0, verticalPoint);
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return [];
+    const geometries = [];
+    const modifiedPivot = this.getModifiedSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    if (this._pitchforkOptions.showMedianLine) {
+      geometries.push({
+        type: "line",
+        start: modifiedPivot,
+        end: mid,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    const dx = mid.x - modifiedPivot.x;
+    const dy = mid.y - modifiedPivot.y;
+    if (this._pitchforkOptions.showOuterLines) {
+      const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p1,
+        end: p1End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+      const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+      geometries.push({
+        type: "line",
+        start: p2,
+        end: p2End,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return false;
+    const modifiedPivot = this.getModifiedSchiffPivot(p0, p1);
+    const mid = midpoint(p1, p2);
+    if (distanceToLineSegment(point, modifiedPivot, mid) <= _ModifiedSchiffPitchfork.HIT_THRESHOLD) return true;
+    const dx = mid.x - modifiedPivot.x;
+    const dy = mid.y - modifiedPivot.y;
+    const p1End = { x: p1.x + dx * 2, y: p1.y + dy * 2 };
+    const p2End = { x: p2.x + dx * 2, y: p2.y + dy * 2 };
+    if (distanceToLineSegment(point, p1, p1End) <= _ModifiedSchiffPitchfork.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p2, p2End) <= _ModifiedSchiffPitchfork.HIT_THRESHOLD) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _ModifiedSchiffPitchfork(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pitchforkOptions }
+    );
+  }
+  static create(id, pivot, swing1, swing2, style, options) {
+    return new _ModifiedSchiffPitchfork(id, [pivot, swing1, swing2], style, options);
+  }
+};
+__publicField(_ModifiedSchiffPitchfork, "REQUIRED_ANCHORS", 3);
+__publicField(_ModifiedSchiffPitchfork, "HIT_THRESHOLD", 5);
+let ModifiedSchiffPitchfork = _ModifiedSchiffPitchfork;
+class InsidePitchforkPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new InsidePitchforkPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class InsidePitchforkPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return;
+    const options = this._drawing.pitchforkOptions;
+    const mid = midpoint(p1, p2);
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    const convergencePoint = this._drawing.getConvergencePoint(p0, mid, 3);
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    const medianEnd = { x: p0.x + dx * 3, y: p0.y + dy * 3 };
+    let drawMedianEnd = medianEnd;
+    let drawConvergence = convergencePoint;
+    if (options.extendLines) {
+      const extMedian = extendLineToViewport(p0, medianEnd, viewport.width, viewport.height, false, true);
+      drawMedianEnd = extMedian.end;
+      const extP1 = extendLineToViewport(p1, convergencePoint, viewport.width, viewport.height, false, true);
+      const extP2 = extendLineToViewport(p2, convergencePoint, viewport.width, viewport.height, false, true);
+      drawConvergence = {
+        x: Math.max(extP1.end.x, extP2.end.x, convergencePoint.x),
+        y: (extP1.end.y + extP2.end.y) / 2
+      };
+    }
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(p1.x * pixelRatio, p1.y * pixelRatio);
+      ctx.lineTo(drawConvergence.x * pixelRatio, drawConvergence.y * pixelRatio);
+      ctx.lineTo(p2.x * pixelRatio, p2.y * pixelRatio);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (options.showMedianLine) {
+      drawDashedLine(ctx, p0, drawMedianEnd, [5, 5], pixelRatio);
+    }
+    if (options.showOuterLines) {
+      if (options.extendLines) {
+        const ext1 = extendLineToViewport(p1, convergencePoint, viewport.width, viewport.height, false, true);
+        const ext2 = extendLineToViewport(p2, convergencePoint, viewport.width, viewport.height, false, true);
+        drawLine(ctx, p1, ext1.end, pixelRatio);
+        drawLine(ctx, p2, ext2.end, pixelRatio);
+      } else {
+        drawLine(ctx, p1, convergencePoint, pixelRatio);
+        drawLine(ctx, p2, convergencePoint, pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p0, p1, pixelRatio);
+    drawLine(ctx, p0, p2, pixelRatio);
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.globalAlpha = 1;
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _InsidePitchfork = class _InsidePitchfork extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showMedianLine, showOuterLines, extendLines, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "inside-pitchfork");
+    __publicField(this, "_pitchforkOptions");
+    this._pitchforkOptions = {
+      ...this._options,
+      showMedianLine: showMedianLine ?? true,
+      showOuterLines: showOuterLines ?? true,
+      extendLines: extendLines ?? true,
+      filled: filled ?? true
+    };
+  }
+  get pitchforkOptions() {
+    return this._pitchforkOptions;
+  }
+  setPitchforkOptions(options) {
+    this._pitchforkOptions = { ...this._pitchforkOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _InsidePitchfork.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new InsidePitchforkPaneView(this)];
+  }
+  /**
+   * Calculate the convergence point on the median line where outer lines meet.
+   * This is a point further along the median line.
+   */
+  getConvergencePoint(p0, mid, factor = 3) {
+    const dx = mid.x - p0.x;
+    const dy = mid.y - p0.y;
+    return {
+      x: p0.x + dx * factor,
+      y: p0.y + dy * factor
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return [];
+    const geometries = [];
+    const mid = midpoint(p1, p2);
+    if (this._pitchforkOptions.showMedianLine) {
+      geometries.push({
+        type: "line",
+        start: p0,
+        end: mid,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    const convergencePoint = this.getConvergencePoint(p0, mid, 3);
+    if (this._pitchforkOptions.showOuterLines) {
+      geometries.push({
+        type: "line",
+        start: p1,
+        end: convergencePoint,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+      geometries.push({
+        type: "line",
+        start: p2,
+        end: convergencePoint,
+        extendRight: this._pitchforkOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p0 || !p1 || !p2) return false;
+    const mid = midpoint(p1, p2);
+    const convergencePoint = this.getConvergencePoint(p0, mid, 3);
+    if (distanceToLineSegment(point, p0, mid) <= _InsidePitchfork.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p1, convergencePoint) <= _InsidePitchfork.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, p2, convergencePoint) <= _InsidePitchfork.HIT_THRESHOLD) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _InsidePitchfork(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pitchforkOptions }
+    );
+  }
+  static create(id, pivot, swing1, swing2, style, options) {
+    return new _InsidePitchfork(id, [pivot, swing1, swing2], style, options);
+  }
+};
+__publicField(_InsidePitchfork, "REQUIRED_ANCHORS", 3);
+__publicField(_InsidePitchfork, "HIT_THRESHOLD", 5);
+let InsidePitchfork = _InsidePitchfork;
+class GannBoxPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new GannBoxPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class GannBoxPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.gannOptions;
+    const priceLevels = options.priceLevels ?? GANN_LEVELS;
+    const timeLevels = options.timeLevels ?? GANN_LEVELS;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    const width = right - left;
+    const height = bottom - top;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
+    drawRect(ctx, { x: left, y: top }, width, height, false, pixelRatio);
+    ctx.globalAlpha = 0.6;
+    for (const level of priceLevels) {
+      if (level === 0 || level === 1) continue;
+      const y2 = top + height * level;
+      drawDashedLine(ctx, { x: left, y: y2 }, { x: right, y: y2 }, [3, 3], pixelRatio);
+      drawLabel(
+        ctx,
+        `${(level * 100).toFixed(0)}%`,
+        { x: right + 5, y: y2 },
+        {
+          font: "10px sans-serif",
+          textColor: this._drawing.style.lineColor,
+          backgroundColor: "transparent",
+          padding: 2
+        },
+        pixelRatio
+      );
+    }
+    for (const level of timeLevels) {
+      if (level === 0 || level === 1) continue;
+      const x2 = left + width * level;
+      drawDashedLine(ctx, { x: x2, y: top }, { x: x2, y: bottom }, [3, 3], pixelRatio);
+    }
+    ctx.globalAlpha = 1;
+    if (options.showDiagonals) {
+      ctx.globalAlpha = 0.5;
+      drawLine(ctx, { x: left, y: top }, { x: right, y: bottom }, pixelRatio);
+      drawLine(ctx, { x: left, y: bottom }, { x: right, y: top }, pixelRatio);
+      ctx.globalAlpha = 1;
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const GANN_LEVELS = [0, 0.25, 0.333, 0.5, 0.667, 0.75, 1];
+const _GannBox = class _GannBox extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { priceLevels, timeLevels, showDiagonals, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "gann-box");
+    __publicField(this, "_gannOptions");
+    this._gannOptions = {
+      ...this._options,
+      priceLevels: priceLevels ?? GANN_LEVELS,
+      timeLevels: timeLevels ?? GANN_LEVELS,
+      showDiagonals: showDiagonals ?? true,
+      filled: filled ?? false
+    };
+  }
+  get gannOptions() {
+    return this._gannOptions;
+  }
+  setGannOptions(options) {
+    this._gannOptions = { ...this._gannOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _GannBox.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new GannBoxPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const priceLevels = this._gannOptions.priceLevels ?? GANN_LEVELS;
+    const timeLevels = this._gannOptions.timeLevels ?? GANN_LEVELS;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    const width = right - left;
+    const height = bottom - top;
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: left, y: top },
+      width,
+      height
+    });
+    for (const level of priceLevels) {
+      if (level === 0 || level === 1) continue;
+      const y2 = top + height * level;
+      geometries.push({
+        type: "line",
+        start: { x: left, y: y2 },
+        end: { x: right, y: y2 }
+      });
+    }
+    for (const level of timeLevels) {
+      if (level === 0 || level === 1) continue;
+      const x2 = left + width * level;
+      geometries.push({
+        type: "line",
+        start: { x: x2, y: top },
+        end: { x: x2, y: bottom }
+      });
+    }
+    if (this._gannOptions.showDiagonals) {
+      geometries.push({
+        type: "line",
+        start: { x: left, y: top },
+        end: { x: right, y: bottom }
+      });
+      geometries.push({
+        type: "line",
+        start: { x: left, y: bottom },
+        end: { x: right, y: top }
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    return point.x >= left && point.x <= right && point.y >= top && point.y <= bottom;
+  }
+  clone(newId) {
+    return new _GannBox(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._gannOptions }
+    );
+  }
+  static create(id, corner1, corner2, style, options) {
+    return new _GannBox(id, [corner1, corner2], style, options);
+  }
+};
+__publicField(_GannBox, "REQUIRED_ANCHORS", 2);
+__publicField(_GannBox, "HIT_THRESHOLD", 5);
+let GannBox = _GannBox;
+const GANN_COLORS = {
+  "8x1": "#F44336",
+  "4x1": "#E91E63",
+  "3x1": "#9C27B0",
+  "2x1": "#673AB7",
+  "1x1": "#2196F3",
+  "1x2": "#00BCD4",
+  "1x3": "#4CAF50",
+  "1x4": "#8BC34A",
+  "1x8": "#CDDC39"
+};
+class GannFanPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new GannFanPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class GannFanPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.gannOptions;
+    const angles = options.angles ?? GANN_FAN_ANGLES;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const baseLen = Math.sqrt(dx * dx + dy * dy);
+    if (baseLen === 0) return;
+    const unitX = dx / baseLen;
+    const unitY = dy / baseLen;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    for (const angle of angles) {
+      const fanDx = unitX * baseLen * 3;
+      const fanDy = unitY * baseLen * 3 * angle.ratio;
+      let end = {
+        x: p1.x + fanDx,
+        y: p1.y + fanDy
+      };
+      if (options.extendLines) {
+        const extended = extendLineToViewport(p1, end, viewport.width, viewport.height, false, true);
+        end = extended.end;
+      }
+      const color = GANN_COLORS[angle.label] ?? this._drawing.style.lineColor;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = (angle.label === "1x1" ? 2 : 1) * this._drawing.style.lineWidth * pixelRatio;
+      drawLine(ctx, p1, end, pixelRatio);
+      if (options.showLabels) {
+        const labelPos = {
+          x: p1.x + fanDx * 0.3,
+          y: p1.y + fanDy * 0.3
+        };
+        drawLabel(
+          ctx,
+          angle.label,
+          labelPos,
+          {
+            font: "10px sans-serif",
+            textColor: "#ffffff",
+            backgroundColor: color + "CC",
+            padding: 2,
+            borderRadius: 2
+          },
+          pixelRatio
+        );
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const GANN_FAN_ANGLES = [
+  { ratio: 8, label: "8x1" },
+  { ratio: 4, label: "4x1" },
+  { ratio: 3, label: "3x1" },
+  { ratio: 2, label: "2x1" },
+  { ratio: 1, label: "1x1" },
+  { ratio: 0.5, label: "1x2" },
+  { ratio: 0.333, label: "1x3" },
+  { ratio: 0.25, label: "1x4" },
+  { ratio: 0.125, label: "1x8" }
+];
+const _GannFan = class _GannFan extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { angles, showLabels, extendLines, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "gann-fan");
+    __publicField(this, "_gannOptions");
+    this._gannOptions = {
+      ...this._options,
+      angles: angles ?? GANN_FAN_ANGLES,
+      showLabels: showLabels ?? true,
+      extendLines: extendLines ?? true
+    };
+  }
+  get gannOptions() {
+    return this._gannOptions;
+  }
+  setGannOptions(options) {
+    this._gannOptions = { ...this._gannOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _GannFan.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new GannFanPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const angles = this._gannOptions.angles ?? GANN_FAN_ANGLES;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const baseLen = Math.sqrt(dx * dx + dy * dy);
+    if (baseLen === 0) return [];
+    const unitX = dx / baseLen;
+    const unitY = dy / baseLen;
+    for (const angle of angles) {
+      const fanDx = unitX * baseLen * 2;
+      const fanDy = unitY * baseLen * 2 * angle.ratio;
+      const end = {
+        x: p1.x + fanDx,
+        y: p1.y + fanDy
+      };
+      geometries.push({
+        type: "line",
+        start: p1,
+        end,
+        extendRight: this._gannOptions.extendLines
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const angles = this._gannOptions.angles ?? GANN_FAN_ANGLES;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const baseLen = Math.sqrt(dx * dx + dy * dy);
+    if (baseLen === 0) return false;
+    const unitX = dx / baseLen;
+    const unitY = dy / baseLen;
+    for (const angle of angles) {
+      const fanDx = unitX * baseLen * 2;
+      const fanDy = unitY * baseLen * 2 * angle.ratio;
+      const end = {
+        x: p1.x + fanDx,
+        y: p1.y + fanDy
+      };
+      if (distanceToLineSegment(point, p1, end) <= _GannFan.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _GannFan(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._gannOptions }
+    );
+  }
+  static create(id, origin, direction, style, options) {
+    return new _GannFan(id, [origin, direction], style, options);
+  }
+};
+__publicField(_GannFan, "REQUIRED_ANCHORS", 2);
+__publicField(_GannFan, "HIT_THRESHOLD", 5);
+let GannFan = _GannFan;
+class GannSquareFixedPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new GannSquareFixedPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class GannSquareFixedPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const center = this._drawing.anchorToPixel(anchors[0], viewport);
+    if (!center) return;
+    const options = this._drawing.gannOptions;
+    const halfSize = this._drawing.getSquarePixelSize(viewport) / 2;
+    const levels = options.levels ?? GANN_SQUARE_LEVELS;
+    const left = center.x - halfSize;
+    const right = center.x + halfSize;
+    const top = center.y - halfSize;
+    const bottom = center.y + halfSize;
+    const size2 = halfSize * 2;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, size2 * pixelRatio, size2 * pixelRatio);
+    }
+    drawRect(ctx, { x: left, y: top }, size2, size2, false, pixelRatio);
+    ctx.globalAlpha = 0.5;
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const y2 = top + size2 * level;
+      const isCardinal = level === 0.5;
+      if (isCardinal) {
+        ctx.globalAlpha = 0.8;
+        drawLine(ctx, { x: left, y: y2 }, { x: right, y: y2 }, pixelRatio);
+        ctx.globalAlpha = 0.5;
+      } else {
+        drawDashedLine(ctx, { x: left, y: y2 }, { x: right, y: y2 }, [3, 3], pixelRatio);
+      }
+      if (options.showLabels) {
+        drawLabel(
+          ctx,
+          `${(level * 100).toFixed(0)}%`,
+          { x: right + 5, y: y2 },
+          {
+            font: "10px sans-serif",
+            textColor: this._drawing.style.lineColor,
+            backgroundColor: "transparent",
+            padding: 2
+          },
+          pixelRatio
+        );
+      }
+    }
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const x2 = left + size2 * level;
+      const isCardinal = level === 0.5;
+      if (isCardinal) {
+        ctx.globalAlpha = 0.8;
+        drawLine(ctx, { x: x2, y: top }, { x: x2, y: bottom }, pixelRatio);
+        ctx.globalAlpha = 0.5;
+      } else {
+        drawDashedLine(ctx, { x: x2, y: top }, { x: x2, y: bottom }, [3, 3], pixelRatio);
+      }
+    }
+    ctx.globalAlpha = 1;
+    if (options.showDiagonals) {
+      ctx.globalAlpha = 0.7;
+      drawLine(ctx, { x: left, y: top }, { x: right, y: bottom }, pixelRatio);
+      drawLine(ctx, { x: left, y: bottom }, { x: right, y: top }, pixelRatio);
+      ctx.globalAlpha = 1;
+    }
+    if (options.showArcs) {
+      ctx.globalAlpha = 0.4;
+      const arcRadius = size2 / 4;
+      ctx.beginPath();
+      ctx.arc(left * pixelRatio, top * pixelRatio, arcRadius * pixelRatio, 0, Math.PI / 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(right * pixelRatio, top * pixelRatio, arcRadius * pixelRatio, Math.PI / 2, Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(right * pixelRatio, bottom * pixelRatio, arcRadius * pixelRatio, Math.PI, Math.PI * 1.5);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(left * pixelRatio, bottom * pixelRatio, arcRadius * pixelRatio, Math.PI * 1.5, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.beginPath();
+    ctx.arc(center.x * pixelRatio, center.y * pixelRatio, 3 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const GANN_SQUARE_LEVELS = [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1];
+const _GannSquareFixed = class _GannSquareFixed extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { squareSize, levels, showDiagonals, showArcs, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "gann-square-fixed");
+    __publicField(this, "_gannOptions");
+    this._gannOptions = {
+      ...this._options,
+      squareSize: squareSize ?? 50,
+      // Default 50 price units
+      levels: levels ?? GANN_SQUARE_LEVELS,
+      showDiagonals: showDiagonals ?? true,
+      showArcs: showArcs ?? false,
+      showLabels: showLabels ?? true,
+      filled: filled ?? false
+    };
+  }
+  get gannOptions() {
+    return this._gannOptions;
+  }
+  setGannOptions(options) {
+    this._gannOptions = { ...this._gannOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _GannSquareFixed.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new GannSquareFixedPaneView(this)];
+  }
+  /**
+   * Get the square size based on price scale
+   */
+  getSquarePixelSize(viewport) {
+    if (!this.isValid()) return 0;
+    const center = this._anchors[0];
+    const halfSize = (this._gannOptions.squareSize ?? 50) / 2;
+    const topY = viewport.priceScale.priceToCoordinate(center.price + halfSize);
+    const bottomY = viewport.priceScale.priceToCoordinate(center.price - halfSize);
+    if (topY === null || bottomY === null) return 0;
+    return Math.abs(bottomY - topY);
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    if (!center) return [];
+    const geometries = [];
+    const halfSize = this.getSquarePixelSize(viewport) / 2;
+    const levels = this._gannOptions.levels ?? GANN_SQUARE_LEVELS;
+    const left = center.x - halfSize;
+    const right = center.x + halfSize;
+    const top = center.y - halfSize;
+    const bottom = center.y + halfSize;
+    const size2 = halfSize * 2;
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: left, y: top },
+      width: size2,
+      height: size2
+    });
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const y2 = top + size2 * level;
+      geometries.push({
+        type: "line",
+        start: { x: left, y: y2 },
+        end: { x: right, y: y2 }
+      });
+    }
+    for (const level of levels) {
+      if (level === 0 || level === 1) continue;
+      const x2 = left + size2 * level;
+      geometries.push({
+        type: "line",
+        start: { x: x2, y: top },
+        end: { x: x2, y: bottom }
+      });
+    }
+    if (this._gannOptions.showDiagonals) {
+      geometries.push({
+        type: "line",
+        start: { x: left, y: top },
+        end: { x: right, y: bottom }
+      });
+      geometries.push({
+        type: "line",
+        start: { x: left, y: bottom },
+        end: { x: right, y: top }
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    if (!center) return false;
+    const halfSize = this.getSquarePixelSize(viewport) / 2;
+    return point.x >= center.x - halfSize && point.x <= center.x + halfSize && point.y >= center.y - halfSize && point.y <= center.y + halfSize;
+  }
+  clone(newId) {
+    return new _GannSquareFixed(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._gannOptions }
+    );
+  }
+  static create(id, center, style, options) {
+    return new _GannSquareFixed(id, [center], style, options);
+  }
+};
+__publicField(_GannSquareFixed, "REQUIRED_ANCHORS", 1);
+__publicField(_GannSquareFixed, "HIT_THRESHOLD", 5);
+let GannSquareFixed = _GannSquareFixed;
+class GannSquarePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new GannSquarePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class GannSquarePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const center = this._drawing.anchorToPixel(anchors[0], viewport);
+    if (!center) return;
+    const options = this._drawing.gannOptions;
+    const radius = this._drawing.getSquareRadius(viewport);
+    const divisions = options.divisions ?? GANN_SQUARE_DIVISIONS;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.fillRect(
+        (center.x - radius) * pixelRatio,
+        (center.y - radius) * pixelRatio,
+        radius * 2 * pixelRatio,
+        radius * 2 * pixelRatio
+      );
+    }
+    drawRect(ctx, { x: center.x - radius, y: center.y - radius }, radius * 2, radius * 2, false, pixelRatio);
+    ctx.globalAlpha = 0.4;
+    for (let i = 1; i < divisions; i++) {
+      const r2 = radius * i / divisions;
+      drawRect(ctx, { x: center.x - r2, y: center.y - r2 }, r2 * 2, r2 * 2, false, pixelRatio);
+    }
+    ctx.globalAlpha = 1;
+    if (options.showCardinalCross) {
+      ctx.globalAlpha = 0.8;
+      drawLine(ctx, { x: center.x - radius, y: center.y }, { x: center.x + radius, y: center.y }, pixelRatio);
+      drawLine(ctx, { x: center.x, y: center.y - radius }, { x: center.x, y: center.y + radius }, pixelRatio);
+      ctx.globalAlpha = 1;
+    }
+    if (options.showDiagonals) {
+      ctx.globalAlpha = 0.6;
+      drawLine(
+        ctx,
+        { x: center.x - radius, y: center.y - radius },
+        { x: center.x + radius, y: center.y + radius },
+        pixelRatio
+      );
+      drawLine(
+        ctx,
+        { x: center.x - radius, y: center.y + radius },
+        { x: center.x + radius, y: center.y - radius },
+        pixelRatio
+      );
+      ctx.globalAlpha = 1;
+    }
+    if (options.showSpiral) {
+      this.drawSpiral(ctx, center, radius, divisions, pixelRatio);
+    }
+    if (options.showLabels) {
+      this.drawNumberLabels(ctx, center, radius, divisions, pixelRatio);
+    }
+    ctx.beginPath();
+    ctx.arc(center.x * pixelRatio, center.y * pixelRatio, 3 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  drawSpiral(ctx, center, radius, _divisions, pixelRatio) {
+    ctx.globalAlpha = 0.5;
+    ctx.beginPath();
+    const totalRotations = 3;
+    const steps = 100;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps * totalRotations * Math.PI * 2;
+      const r2 = t / (totalRotations * Math.PI * 2) * radius;
+      const x2 = center.x + r2 * Math.cos(t - Math.PI / 2);
+      const y2 = center.y + r2 * Math.sin(t - Math.PI / 2);
+      if (i === 0) {
+        ctx.moveTo(x2 * pixelRatio, y2 * pixelRatio);
+      } else {
+        ctx.lineTo(x2 * pixelRatio, y2 * pixelRatio);
+      }
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  drawNumberLabels(ctx, center, radius, divisions, pixelRatio) {
+    const cellSize = radius / divisions;
+    const fontSize = Math.max(8, Math.min(12, cellSize * 0.4));
+    ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+    ctx.fillStyle = this._drawing.style.lineColor || "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("1", center.x * pixelRatio, center.y * pixelRatio);
+    let num = 2;
+    let layer = 1;
+    const maxLayers = Math.min(divisions, 4);
+    while (layer <= maxLayers && num <= 81) {
+      const offset = cellSize * layer;
+      for (let i = -layer + 1; i <= layer && num <= 81; i++) {
+        const x2 = center.x + offset;
+        const y2 = center.y - cellSize * i;
+        if (Math.abs(x2 - center.x) <= radius && Math.abs(y2 - center.y) <= radius) {
+          ctx.fillText(String(num), x2 * pixelRatio, y2 * pixelRatio);
+        }
+        num++;
+      }
+      for (let i = layer - 1; i >= -layer && num <= 81; i--) {
+        const x2 = center.x + cellSize * i;
+        const y2 = center.y - offset;
+        if (Math.abs(x2 - center.x) <= radius && Math.abs(y2 - center.y) <= radius) {
+          ctx.fillText(String(num), x2 * pixelRatio, y2 * pixelRatio);
+        }
+        num++;
+      }
+      for (let i = -layer + 1; i <= layer && num <= 81; i++) {
+        const x2 = center.x - offset;
+        const y2 = center.y + cellSize * i;
+        if (Math.abs(x2 - center.x) <= radius && Math.abs(y2 - center.y) <= radius) {
+          ctx.fillText(String(num), x2 * pixelRatio, y2 * pixelRatio);
+        }
+        num++;
+      }
+      for (let i = -layer + 1; i <= layer && num <= 81; i++) {
+        const x2 = center.x + cellSize * i;
+        const y2 = center.y + offset;
+        if (Math.abs(x2 - center.x) <= radius && Math.abs(y2 - center.y) <= radius) {
+          ctx.fillText(String(num), x2 * pixelRatio, y2 * pixelRatio);
+        }
+        num++;
+      }
+      layer++;
+    }
+  }
+}
+const GANN_SQUARE_DIVISIONS = 8;
+const _GannSquare = class _GannSquare extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { divisions, showDiagonals, showCardinalCross, showSpiral, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "gann-square");
+    __publicField(this, "_gannOptions");
+    this._gannOptions = {
+      ...this._options,
+      divisions: divisions ?? GANN_SQUARE_DIVISIONS,
+      showDiagonals: showDiagonals ?? true,
+      showCardinalCross: showCardinalCross ?? true,
+      showSpiral: showSpiral ?? false,
+      showLabels: showLabels ?? true,
+      filled: filled ?? false
+    };
+  }
+  get gannOptions() {
+    return this._gannOptions;
+  }
+  setGannOptions(options) {
+    this._gannOptions = { ...this._gannOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _GannSquare.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new GannSquarePaneView(this)];
+  }
+  /**
+   * Get the square size from center to corner
+   */
+  getSquareRadius(viewport) {
+    if (!this.isValid()) return 0;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    const corner = this.anchorToPixel(this._anchors[1], viewport);
+    if (!center || !corner) return 0;
+    const dx = Math.abs(corner.x - center.x);
+    const dy = Math.abs(corner.y - center.y);
+    return Math.max(dx, dy);
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    if (!center) return [];
+    const geometries = [];
+    const radius = this.getSquareRadius(viewport);
+    const divisions = this._gannOptions.divisions ?? GANN_SQUARE_DIVISIONS;
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: center.x - radius, y: center.y - radius },
+      width: radius * 2,
+      height: radius * 2
+    });
+    for (let i = 1; i < divisions; i++) {
+      const r2 = radius * i / divisions;
+      geometries.push({
+        type: "rectangle",
+        topLeft: { x: center.x - r2, y: center.y - r2 },
+        width: r2 * 2,
+        height: r2 * 2
+      });
+    }
+    if (this._gannOptions.showCardinalCross) {
+      geometries.push({
+        type: "line",
+        start: { x: center.x - radius, y: center.y },
+        end: { x: center.x + radius, y: center.y }
+      });
+      geometries.push({
+        type: "line",
+        start: { x: center.x, y: center.y - radius },
+        end: { x: center.x, y: center.y + radius }
+      });
+    }
+    if (this._gannOptions.showDiagonals) {
+      geometries.push({
+        type: "line",
+        start: { x: center.x - radius, y: center.y - radius },
+        end: { x: center.x + radius, y: center.y + radius }
+      });
+      geometries.push({
+        type: "line",
+        start: { x: center.x - radius, y: center.y + radius },
+        end: { x: center.x + radius, y: center.y - radius }
+      });
+    }
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    if (!center) return false;
+    const radius = this.getSquareRadius(viewport);
+    return point.x >= center.x - radius && point.x <= center.x + radius && point.y >= center.y - radius && point.y <= center.y + radius;
+  }
+  clone(newId) {
+    return new _GannSquare(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._gannOptions }
+    );
+  }
+  static create(id, center, corner, style, options) {
+    return new _GannSquare(id, [center, corner], style, options);
+  }
+};
+__publicField(_GannSquare, "REQUIRED_ANCHORS", 2);
+__publicField(_GannSquare, "HIT_THRESHOLD", 5);
+let GannSquare = _GannSquare;
+class LongPositionPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new LongPositionPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class LongPositionPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const entry = this._drawing.anchorToPixel(anchors[0], viewport);
+    const stopLoss = this._drawing.anchorToPixel(anchors[1], viewport);
+    const takeProfit = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!entry || !stopLoss || !takeProfit) return;
+    const options = this._drawing.positionOptions;
+    const info = this._drawing.getPositionInfo();
+    const width = 200;
+    ctx.fillStyle = "rgba(239, 83, 80, 0.3)";
+    const riskTop = Math.min(entry.y, stopLoss.y);
+    const riskHeight = Math.abs(stopLoss.y - entry.y);
+    ctx.fillRect(entry.x * pixelRatio, riskTop * pixelRatio, width * pixelRatio, riskHeight * pixelRatio);
+    ctx.strokeStyle = "#ef5350";
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(entry.x * pixelRatio, riskTop * pixelRatio, width * pixelRatio, riskHeight * pixelRatio);
+    ctx.fillStyle = "rgba(38, 166, 154, 0.3)";
+    const rewardTop = Math.min(entry.y, takeProfit.y);
+    const rewardHeight = Math.abs(takeProfit.y - entry.y);
+    ctx.fillRect(entry.x * pixelRatio, rewardTop * pixelRatio, width * pixelRatio, rewardHeight * pixelRatio);
+    ctx.strokeStyle = "#26a69a";
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(entry.x * pixelRatio, rewardTop * pixelRatio, width * pixelRatio, rewardHeight * pixelRatio);
+    ctx.strokeStyle = "#2196F3";
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, { x: entry.x, y: entry.y }, { x: entry.x + width, y: entry.y }, pixelRatio);
+    ctx.strokeStyle = "#ef5350";
+    ctx.lineWidth = 2 * pixelRatio;
+    ctx.setLineDash([5 * pixelRatio, 3 * pixelRatio]);
+    drawLine(ctx, { x: entry.x, y: stopLoss.y }, { x: entry.x + width, y: stopLoss.y }, pixelRatio);
+    ctx.strokeStyle = "#26a69a";
+    drawLine(ctx, { x: entry.x, y: takeProfit.y }, { x: entry.x + width, y: takeProfit.y }, pixelRatio);
+    ctx.setLineDash([]);
+    const fontSize = 11;
+    ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const labelX = entry.x + width + 5;
+    ctx.fillStyle = "#2196F3";
+    let entryText = "Entry";
+    if (options.showPrices) {
+      entryText += `: $${formatPrice(info.entry)}`;
+    }
+    ctx.fillText(entryText, labelX * pixelRatio, entry.y * pixelRatio);
+    ctx.fillStyle = "#ef5350";
+    let slText = "Stop";
+    if (options.showPrices) {
+      slText += `: $${formatPrice(info.stopLoss)}`;
+    }
+    if (options.showPercentage) {
+      slText += ` (-${info.riskPercent.toFixed(2)}%)`;
+    }
+    ctx.fillText(slText, labelX * pixelRatio, stopLoss.y * pixelRatio);
+    ctx.fillStyle = "#26a69a";
+    let tpText = "Target";
+    if (options.showPrices) {
+      tpText += `: $${formatPrice(info.takeProfit)}`;
+    }
+    if (options.showPercentage) {
+      tpText += ` (+${info.rewardPercent.toFixed(2)}%)`;
+    }
+    ctx.fillText(tpText, labelX * pixelRatio, takeProfit.y * pixelRatio);
+    if (options.showRiskReward) {
+      ctx.fillStyle = "#ffffff";
+      const rrText = `R:R = 1:${info.riskRewardRatio.toFixed(2)}`;
+      const rrY = (entry.y + takeProfit.y) / 2;
+      ctx.fillText(rrText, (entry.x + 10) * pixelRatio, rrY * pixelRatio);
+    }
+    ctx.fillStyle = "#26a69a";
+    ctx.font = `bold ${14 * pixelRatio}px sans-serif`;
+    ctx.fillText("LONG", (entry.x + 10) * pixelRatio, (entry.y - 15) * pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _LongPosition = class _LongPosition extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showPercentage, showRiskReward, showPnL, quantity, accountSize, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "long-position");
+    __publicField(this, "_positionOptions");
+    this._positionOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showPercentage: showPercentage ?? true,
+      showRiskReward: showRiskReward ?? true,
+      showPnL: showPnL ?? true,
+      quantity: quantity ?? 1,
+      accountSize: accountSize ?? 1e4
+    };
+  }
+  get positionOptions() {
+    return this._positionOptions;
+  }
+  setPositionOptions(options) {
+    this._positionOptions = { ...this._positionOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _LongPosition.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new LongPositionPaneView(this)];
+  }
+  /**
+   * Get position info
+   * Anchors: [0] = entry, [1] = stop loss, [2] = take profit
+   */
+  getPositionInfo() {
+    if (!this.isValid()) {
+      return {
+        entry: 0,
+        stopLoss: 0,
+        takeProfit: 0,
+        risk: 0,
+        reward: 0,
+        riskRewardRatio: 0,
+        riskPercent: 0,
+        rewardPercent: 0
+      };
+    }
+    const entry = this._anchors[0].price;
+    const stopLoss = this._anchors[1].price;
+    const takeProfit = this._anchors[2].price;
+    const risk = Math.abs(entry - stopLoss);
+    const reward = Math.abs(takeProfit - entry);
+    const riskRewardRatio = risk !== 0 ? reward / risk : 0;
+    const riskPercent = entry !== 0 ? risk / entry * 100 : 0;
+    const rewardPercent = entry !== 0 ? reward / entry * 100 : 0;
+    return {
+      entry,
+      stopLoss,
+      takeProfit,
+      risk,
+      reward,
+      riskRewardRatio,
+      riskPercent,
+      rewardPercent
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    const width = 200;
+    const riskTop = Math.min(p1.y, p2.y);
+    const riskHeight = Math.abs(p2.y - p1.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: p1.x, y: riskTop },
+      width,
+      height: riskHeight
+    });
+    const rewardTop = Math.min(p1.y, p3.y);
+    const rewardHeight = Math.abs(p3.y - p1.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: p1.x, y: rewardTop },
+      width,
+      height: rewardHeight
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    const width = 200;
+    const left = p1.x;
+    const right = p1.x + width;
+    const top = Math.min(p2.y, p3.y);
+    const bottom = Math.max(p2.y, p3.y);
+    return point.x >= left && point.x <= right && point.y >= top && point.y <= bottom;
+  }
+  clone(newId) {
+    return new _LongPosition(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._positionOptions }
+    );
+  }
+  static create(id, entry, stopLoss, takeProfit, style, options) {
+    return new _LongPosition(id, [entry, stopLoss, takeProfit], style, options);
+  }
+};
+__publicField(_LongPosition, "REQUIRED_ANCHORS", 3);
+__publicField(_LongPosition, "HIT_THRESHOLD", 5);
+let LongPosition = _LongPosition;
+class ShortPositionPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ShortPositionPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ShortPositionPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const entry = this._drawing.anchorToPixel(anchors[0], viewport);
+    const stopLoss = this._drawing.anchorToPixel(anchors[1], viewport);
+    const takeProfit = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!entry || !stopLoss || !takeProfit) return;
+    const options = this._drawing.positionOptions;
+    const info = this._drawing.getPositionInfo();
+    const width = 200;
+    ctx.fillStyle = "rgba(239, 83, 80, 0.3)";
+    const riskTop = Math.min(entry.y, stopLoss.y);
+    const riskHeight = Math.abs(stopLoss.y - entry.y);
+    ctx.fillRect(entry.x * pixelRatio, riskTop * pixelRatio, width * pixelRatio, riskHeight * pixelRatio);
+    ctx.strokeStyle = "#ef5350";
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(entry.x * pixelRatio, riskTop * pixelRatio, width * pixelRatio, riskHeight * pixelRatio);
+    ctx.fillStyle = "rgba(38, 166, 154, 0.3)";
+    const rewardTop = Math.min(entry.y, takeProfit.y);
+    const rewardHeight = Math.abs(takeProfit.y - entry.y);
+    ctx.fillRect(entry.x * pixelRatio, rewardTop * pixelRatio, width * pixelRatio, rewardHeight * pixelRatio);
+    ctx.strokeStyle = "#26a69a";
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(entry.x * pixelRatio, rewardTop * pixelRatio, width * pixelRatio, rewardHeight * pixelRatio);
+    ctx.strokeStyle = "#2196F3";
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, { x: entry.x, y: entry.y }, { x: entry.x + width, y: entry.y }, pixelRatio);
+    ctx.strokeStyle = "#ef5350";
+    ctx.lineWidth = 2 * pixelRatio;
+    ctx.setLineDash([5 * pixelRatio, 3 * pixelRatio]);
+    drawLine(ctx, { x: entry.x, y: stopLoss.y }, { x: entry.x + width, y: stopLoss.y }, pixelRatio);
+    ctx.strokeStyle = "#26a69a";
+    drawLine(ctx, { x: entry.x, y: takeProfit.y }, { x: entry.x + width, y: takeProfit.y }, pixelRatio);
+    ctx.setLineDash([]);
+    const fontSize = 11;
+    ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const labelX = entry.x + width + 5;
+    ctx.fillStyle = "#2196F3";
+    let entryText = "Entry";
+    if (options.showPrices) {
+      entryText += `: $${formatPrice(info.entry)}`;
+    }
+    ctx.fillText(entryText, labelX * pixelRatio, entry.y * pixelRatio);
+    ctx.fillStyle = "#ef5350";
+    let slText = "Stop";
+    if (options.showPrices) {
+      slText += `: $${formatPrice(info.stopLoss)}`;
+    }
+    if (options.showPercentage) {
+      slText += ` (-${info.riskPercent.toFixed(2)}%)`;
+    }
+    ctx.fillText(slText, labelX * pixelRatio, stopLoss.y * pixelRatio);
+    ctx.fillStyle = "#26a69a";
+    let tpText = "Target";
+    if (options.showPrices) {
+      tpText += `: $${formatPrice(info.takeProfit)}`;
+    }
+    if (options.showPercentage) {
+      tpText += ` (+${info.rewardPercent.toFixed(2)}%)`;
+    }
+    ctx.fillText(tpText, labelX * pixelRatio, takeProfit.y * pixelRatio);
+    if (options.showRiskReward) {
+      ctx.fillStyle = "#ffffff";
+      const rrText = `R:R = 1:${info.riskRewardRatio.toFixed(2)}`;
+      const rrY = (entry.y + takeProfit.y) / 2;
+      ctx.fillText(rrText, (entry.x + 10) * pixelRatio, rrY * pixelRatio);
+    }
+    ctx.fillStyle = "#ef5350";
+    ctx.font = `bold ${14 * pixelRatio}px sans-serif`;
+    ctx.fillText("SHORT", (entry.x + 10) * pixelRatio, (entry.y + 15) * pixelRatio);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _ShortPosition = class _ShortPosition extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showPercentage, showRiskReward, showPnL, quantity, accountSize, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "short-position");
+    __publicField(this, "_positionOptions");
+    this._positionOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showPercentage: showPercentage ?? true,
+      showRiskReward: showRiskReward ?? true,
+      showPnL: showPnL ?? true,
+      quantity: quantity ?? 1,
+      accountSize: accountSize ?? 1e4
+    };
+  }
+  get positionOptions() {
+    return this._positionOptions;
+  }
+  setPositionOptions(options) {
+    this._positionOptions = { ...this._positionOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ShortPosition.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ShortPositionPaneView(this)];
+  }
+  /**
+   * Get position info
+   * Anchors: [0] = entry, [1] = stop loss (above entry), [2] = take profit (below entry)
+   */
+  getPositionInfo() {
+    if (!this.isValid()) {
+      return {
+        entry: 0,
+        stopLoss: 0,
+        takeProfit: 0,
+        risk: 0,
+        reward: 0,
+        riskRewardRatio: 0,
+        riskPercent: 0,
+        rewardPercent: 0
+      };
+    }
+    const entry = this._anchors[0].price;
+    const stopLoss = this._anchors[1].price;
+    const takeProfit = this._anchors[2].price;
+    const risk = Math.abs(stopLoss - entry);
+    const reward = Math.abs(entry - takeProfit);
+    const riskRewardRatio = risk !== 0 ? reward / risk : 0;
+    const riskPercent = entry !== 0 ? risk / entry * 100 : 0;
+    const rewardPercent = entry !== 0 ? reward / entry * 100 : 0;
+    return {
+      entry,
+      stopLoss,
+      takeProfit,
+      risk,
+      reward,
+      riskRewardRatio,
+      riskPercent,
+      rewardPercent
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return [];
+    const geometries = [];
+    const width = 200;
+    const riskTop = Math.min(p1.y, p2.y);
+    const riskHeight = Math.abs(p2.y - p1.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: p1.x, y: riskTop },
+      width,
+      height: riskHeight
+    });
+    const rewardTop = Math.min(p1.y, p3.y);
+    const rewardHeight = Math.abs(p3.y - p1.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: p1.x, y: rewardTop },
+      width,
+      height: rewardHeight
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return false;
+    const width = 200;
+    const left = p1.x;
+    const right = p1.x + width;
+    const top = Math.min(p2.y, p3.y);
+    const bottom = Math.max(p2.y, p3.y);
+    return point.x >= left && point.x <= right && point.y >= top && point.y <= bottom;
+  }
+  clone(newId) {
+    return new _ShortPosition(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._positionOptions }
+    );
+  }
+  static create(id, entry, stopLoss, takeProfit, style, options) {
+    return new _ShortPosition(id, [entry, stopLoss, takeProfit], style, options);
+  }
+};
+__publicField(_ShortPosition, "REQUIRED_ANCHORS", 3);
+__publicField(_ShortPosition, "HIT_THRESHOLD", 5);
+let ShortPosition = _ShortPosition;
+class DateRangePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new DateRangePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "bottom";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class DateRangePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio, bitmapSize } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.dateRangeOptions;
+    const info = this._drawing.getDateRangeInfo();
+    const lineColor = this._drawing.style.lineColor || "#2196F3";
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const width = right - left;
+    const height = bitmapSize.height / pixelRatio;
+    if (options.filled) {
+      ctx.fillStyle = lineColor + "20";
+      ctx.fillRect(left * pixelRatio, 0, width * pixelRatio, height * pixelRatio);
+    }
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.setLineDash([5 * pixelRatio, 3 * pixelRatio]);
+    drawLine(ctx, { x: p1.x, y: 0 }, { x: p1.x, y: height }, pixelRatio);
+    drawLine(ctx, { x: p2.x, y: 0 }, { x: p2.x, y: height }, pixelRatio);
+    ctx.setLineDash([]);
+    const midY = height / 2;
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, { x: left, y: midY }, { x: right, y: midY }, pixelRatio);
+    const arrowSize = 8;
+    ctx.fillStyle = lineColor;
+    ctx.beginPath();
+    ctx.moveTo(left * pixelRatio, midY * pixelRatio);
+    ctx.lineTo((left + arrowSize) * pixelRatio, (midY - arrowSize / 2) * pixelRatio);
+    ctx.lineTo((left + arrowSize) * pixelRatio, (midY + arrowSize / 2) * pixelRatio);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(right * pixelRatio, midY * pixelRatio);
+    ctx.lineTo((right - arrowSize) * pixelRatio, (midY - arrowSize / 2) * pixelRatio);
+    ctx.lineTo((right - arrowSize) * pixelRatio, (midY + arrowSize / 2) * pixelRatio);
+    ctx.closePath();
+    ctx.fill();
+    const centerX = (left + right) / 2;
+    const fontSize = 12;
+    ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    let labelText = "";
+    if (options.showBars) {
+      labelText += `${info.bars} bars`;
+    }
+    if (options.showDays) {
+      if (labelText) labelText += " | ";
+      labelText += `${info.days} days`;
+    }
+    if (labelText) {
+      const textMetrics = ctx.measureText(labelText);
+      const textWidth = textMetrics.width / pixelRatio;
+      const padding = 6;
+      const labelY = midY - 10;
+      ctx.fillStyle = "#1e222d";
+      ctx.fillRect(
+        (centerX - textWidth / 2 - padding) * pixelRatio,
+        (labelY - fontSize - padding) * pixelRatio,
+        (textWidth + padding * 2) * pixelRatio,
+        (fontSize + padding * 2) * pixelRatio
+      );
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.strokeRect(
+        (centerX - textWidth / 2 - padding) * pixelRatio,
+        (labelY - fontSize - padding) * pixelRatio,
+        (textWidth + padding * 2) * pixelRatio,
+        (fontSize + padding * 2) * pixelRatio
+      );
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(labelText, centerX * pixelRatio, labelY * pixelRatio);
+    }
+    if (options.showDates) {
+      ctx.font = `${10 * pixelRatio}px sans-serif`;
+      ctx.fillStyle = lineColor;
+      const startDate = this.formatTime(info.startTime);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(startDate, p1.x * pixelRatio, (height - 25) * pixelRatio);
+      const endDate = this.formatTime(info.endTime);
+      ctx.fillText(endDate, p2.x * pixelRatio, (height - 25) * pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  formatTime(time) {
+    if (typeof time === "string") {
+      return time;
+    }
+    if (typeof time === "number") {
+      const date = new Date(time * 1e3);
+      return date.toISOString().split("T")[0];
+    }
+    return String(time);
+  }
+}
+const _DateRange = class _DateRange extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showBars, showDays, showDates, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "date-range");
+    __publicField(this, "_dateRangeOptions");
+    this._dateRangeOptions = {
+      ...this._options,
+      showBars: showBars ?? true,
+      showDays: showDays ?? true,
+      showDates: showDates ?? true,
+      filled: filled ?? true
+    };
+  }
+  get dateRangeOptions() {
+    return this._dateRangeOptions;
+  }
+  setDateRangeOptions(options) {
+    this._dateRangeOptions = { ...this._dateRangeOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _DateRange.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new DateRangePaneView(this)];
+  }
+  /**
+   * Get date range info
+   */
+  getDateRangeInfo() {
+    if (!this.isValid()) {
+      return { startTime: null, endTime: null, days: 0, bars: 0 };
+    }
+    const startTime = this._anchors[0].time;
+    const endTime = this._anchors[1].time;
+    let days = 0;
+    if (typeof startTime === "string" && typeof endTime === "string") {
+      const start = new Date(startTime);
+      const end = new Date(endTime);
+      days = Math.abs(Math.floor((end.getTime() - start.getTime()) / (1e3 * 60 * 60 * 24)));
+    } else if (typeof startTime === "number" && typeof endTime === "number") {
+      days = Math.abs(Math.floor((endTime - startTime) / (60 * 60 * 24)));
+    }
+    const bars = days;
+    return { startTime, endTime, days, bars };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const left = Math.min(p1.x, p2.x);
+    const width = Math.abs(p2.x - p1.x);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: left, y: 0 },
+      width,
+      height: viewport.height
+    });
+    geometries.push({
+      type: "line",
+      start: { x: p1.x, y: 0 },
+      end: { x: p1.x, y: viewport.height }
+    });
+    geometries.push({
+      type: "line",
+      start: { x: p2.x, y: 0 },
+      end: { x: p2.x, y: viewport.height }
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    return point.x >= left && point.x <= right;
+  }
+  clone(newId) {
+    return new _DateRange(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._dateRangeOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _DateRange(id, [start, end], style, options);
+  }
+};
+__publicField(_DateRange, "REQUIRED_ANCHORS", 2);
+__publicField(_DateRange, "HIT_THRESHOLD", 5);
+let DateRange = _DateRange;
+class DatePriceRangePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new DatePriceRangePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class DatePriceRangePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p1 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p2 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p1 || !p2) return;
+    const options = this._drawing.measureOptions;
+    const info = this._drawing.getMeasureInfo();
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    const width = right - left;
+    const height = bottom - top;
+    const color = info.isUp ? "#26a69a" : "#ef5350";
+    if (options.filled) {
+      ctx.fillStyle = color + "20";
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, p1, p2, pixelRatio);
+    ctx.setLineDash([3 * pixelRatio, 3 * pixelRatio]);
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.globalAlpha = 0.5;
+    drawLine(ctx, p1, { x: p2.x, y: p1.y }, pixelRatio);
+    drawLine(ctx, { x: p2.x, y: p1.y }, p2, pixelRatio);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    const centerX = (left + right) / 2;
+    const centerY = (top + bottom) / 2;
+    const fontSize = 11;
+    const lineHeight = fontSize + 4;
+    const padding = 8;
+    const lines = [];
+    if (options.showPrices) {
+      const sign = info.priceChange >= 0 ? "+" : "";
+      lines.push(`${sign}$${formatPrice(info.priceChange)}`);
+    }
+    if (options.showPercentage) {
+      const sign = info.priceChangePercent >= 0 ? "+" : "";
+      lines.push(`${sign}${info.priceChangePercent.toFixed(2)}%`);
+    }
+    if (options.showBars) {
+      lines.push(`${info.bars} bars`);
+    }
+    if (options.showDays) {
+      lines.push(`${info.days} days`);
+    }
+    if (lines.length > 0) {
+      ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+      let maxWidth = 0;
+      for (const line of lines) {
+        const textWidth = ctx.measureText(line).width / pixelRatio;
+        maxWidth = Math.max(maxWidth, textWidth);
+      }
+      const panelWidth = maxWidth + padding * 2;
+      const panelHeight = lines.length * lineHeight + padding * 2;
+      const panelX = centerX - panelWidth / 2;
+      const panelY = centerY - panelHeight / 2;
+      ctx.fillStyle = "#1e222d";
+      ctx.fillRect(
+        panelX * pixelRatio,
+        panelY * pixelRatio,
+        panelWidth * pixelRatio,
+        panelHeight * pixelRatio
+      );
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.strokeRect(
+        panelX * pixelRatio,
+        panelY * pixelRatio,
+        panelWidth * pixelRatio,
+        panelHeight * pixelRatio
+      );
+      ctx.fillStyle = color;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (let i = 0; i < lines.length; i++) {
+        const textY = panelY + padding + (i + 0.5) * lineHeight;
+        ctx.fillText(lines[i], centerX * pixelRatio, textY * pixelRatio);
+      }
+    }
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(p1.x * pixelRatio, p1.y * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(p2.x * pixelRatio, p2.y * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _DatePriceRange = class _DatePriceRange extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showPercentage, showBars, showDays, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "date-price-range");
+    __publicField(this, "_measureOptions");
+    this._measureOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showPercentage: showPercentage ?? true,
+      showBars: showBars ?? true,
+      showDays: showDays ?? true,
+      filled: filled ?? true
+    };
+  }
+  get measureOptions() {
+    return this._measureOptions;
+  }
+  setMeasureOptions(options) {
+    this._measureOptions = { ...this._measureOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _DatePriceRange.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new DatePriceRangePaneView(this)];
+  }
+  /**
+   * Get measurement info
+   */
+  getMeasureInfo() {
+    if (!this.isValid()) {
+      return {
+        startPrice: 0,
+        endPrice: 0,
+        priceChange: 0,
+        priceChangePercent: 0,
+        startTime: null,
+        endTime: null,
+        days: 0,
+        bars: 0,
+        isUp: true
+      };
+    }
+    const startPrice = this._anchors[0].price;
+    const endPrice = this._anchors[1].price;
+    const priceChange = endPrice - startPrice;
+    const priceChangePercent = startPrice !== 0 ? priceChange / startPrice * 100 : 0;
+    const isUp = priceChange >= 0;
+    const startTime = this._anchors[0].time;
+    const endTime = this._anchors[1].time;
+    let days = 0;
+    if (typeof startTime === "string" && typeof endTime === "string") {
+      const start = new Date(startTime);
+      const end = new Date(endTime);
+      days = Math.abs(Math.floor((end.getTime() - start.getTime()) / (1e3 * 60 * 60 * 24)));
+    } else if (typeof startTime === "number" && typeof endTime === "number") {
+      days = Math.abs(Math.floor((endTime - startTime) / (60 * 60 * 24)));
+    }
+    const bars = days;
+    return {
+      startPrice,
+      endPrice,
+      priceChange,
+      priceChangePercent,
+      startTime,
+      endTime,
+      days,
+      bars,
+      isUp
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return [];
+    const geometries = [];
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    const width = right - left;
+    const height = bottom - top;
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: left, y: top },
+      width,
+      height
+    });
+    geometries.push({
+      type: "line",
+      start: p1,
+      end: p2
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return false;
+    const left = Math.min(p1.x, p2.x);
+    const right = Math.max(p1.x, p2.x);
+    const top = Math.min(p1.y, p2.y);
+    const bottom = Math.max(p1.y, p2.y);
+    return point.x >= left && point.x <= right && point.y >= top && point.y <= bottom;
+  }
+  clone(newId) {
+    return new _DatePriceRange(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._measureOptions }
+    );
+  }
+  static create(id, start, end, style, options) {
+    return new _DatePriceRange(id, [start, end], style, options);
+  }
+};
+__publicField(_DatePriceRange, "REQUIRED_ANCHORS", 2);
+__publicField(_DatePriceRange, "HIT_THRESHOLD", 5);
+let DatePriceRange = _DatePriceRange;
+class ProjectionPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ProjectionPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ProjectionPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const pA = this._drawing.anchorToPixel(anchors[0], viewport);
+    const pB = this._drawing.anchorToPixel(anchors[1], viewport);
+    const pC = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!pA || !pB || !pC) return;
+    const options = this._drawing.projectionOptions;
+    const info = this._drawing.getProjectionInfo();
+    const lineColor = this._drawing.style.lineColor || "#9C27B0";
+    const dy = pB.y - pA.y;
+    const dx = pB.x - pA.x;
+    const pD = {
+      x: pC.x + dx,
+      y: pC.y + dy
+    };
+    const color = info.isUp ? "#26a69a" : "#ef5350";
+    if (options.filled) {
+      const left = Math.min(pC.x, pD.x);
+      const top = Math.min(pC.y, pD.y);
+      const width = Math.abs(pD.x - pC.x);
+      const height = Math.abs(pD.y - pC.y);
+      ctx.fillStyle = color + "20";
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, pA, pB, pixelRatio);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, pC, pD, pixelRatio);
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.globalAlpha = 0.5;
+    drawDashedLine(ctx, pA, pC, [5, 3], pixelRatio);
+    drawDashedLine(ctx, pB, pD, [5, 3], pixelRatio);
+    ctx.globalAlpha = 1;
+    const points = [
+      { point: pA, label: "A" },
+      { point: pB, label: "B" },
+      { point: pC, label: "C" },
+      { point: pD, label: "D" }
+    ];
+    const fontSize = 11;
+    ctx.font = `bold ${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const { point, label } of points) {
+      ctx.fillStyle = label === "D" ? color : lineColor;
+      ctx.beginPath();
+      ctx.arc(point.x * pixelRatio, point.y * pixelRatio, 6 * pixelRatio, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(label, point.x * pixelRatio, point.y * pixelRatio);
+    }
+    if (options.showLabels) {
+      const panelX = pD.x + 15;
+      const panelY = pD.y;
+      const padding = 6;
+      const lineHeight = fontSize + 3;
+      const lines = [];
+      if (options.showPrices) {
+        lines.push(`Target: $${formatPrice(info.targetPrice)}`);
+      }
+      if (options.showPercentage) {
+        const sign = info.movePercent >= 0 ? "+" : "";
+        lines.push(`Move: ${sign}${info.movePercent.toFixed(2)}%`);
+      }
+      if (lines.length > 0) {
+        ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+        let maxWidth = 0;
+        for (const line of lines) {
+          const textWidth = ctx.measureText(line).width / pixelRatio;
+          maxWidth = Math.max(maxWidth, textWidth);
+        }
+        const boxWidth = maxWidth + padding * 2;
+        const boxHeight = lines.length * lineHeight + padding * 2;
+        ctx.fillStyle = "#1e222d";
+        ctx.fillRect(
+          panelX * pixelRatio,
+          (panelY - boxHeight / 2) * pixelRatio,
+          boxWidth * pixelRatio,
+          boxHeight * pixelRatio
+        );
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1 * pixelRatio;
+        ctx.strokeRect(
+          panelX * pixelRatio,
+          (panelY - boxHeight / 2) * pixelRatio,
+          boxWidth * pixelRatio,
+          boxHeight * pixelRatio
+        );
+        ctx.fillStyle = color;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        for (let i = 0; i < lines.length; i++) {
+          const textY = panelY - boxHeight / 2 + padding + i * lineHeight;
+          ctx.fillText(lines[i], (panelX + padding) * pixelRatio, textY * pixelRatio);
+        }
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Projection = class _Projection extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showPercentage, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "projection");
+    __publicField(this, "_projectionOptions");
+    this._projectionOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showPercentage: showPercentage ?? true,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true
+    };
+  }
+  get projectionOptions() {
+    return this._projectionOptions;
+  }
+  setProjectionOptions(options) {
+    this._projectionOptions = { ...this._projectionOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Projection.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ProjectionPaneView(this)];
+  }
+  /**
+   * Get projection info
+   * Anchors: [0] = A (start of reference move)
+   *          [1] = B (end of reference move)
+   *          [2] = C (projection start point)
+   */
+  getProjectionInfo() {
+    if (!this.isValid()) {
+      return {
+        priceA: 0,
+        priceB: 0,
+        priceC: 0,
+        targetPrice: 0,
+        moveSize: 0,
+        movePercent: 0,
+        isUp: true
+      };
+    }
+    const priceA = this._anchors[0].price;
+    const priceB = this._anchors[1].price;
+    const priceC = this._anchors[2].price;
+    const moveSize = priceB - priceA;
+    const movePercent = priceA !== 0 ? moveSize / priceA * 100 : 0;
+    const targetPrice = priceC + moveSize;
+    const isUp = moveSize >= 0;
+    return {
+      priceA,
+      priceB,
+      priceC,
+      targetPrice,
+      moveSize,
+      movePercent,
+      isUp
+    };
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const pA = this.anchorToPixel(this._anchors[0], viewport);
+    const pB = this.anchorToPixel(this._anchors[1], viewport);
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pA || !pB || !pC) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: pA,
+      end: pB
+    });
+    const dy = pB.y - pA.y;
+    const dx = pB.x - pA.x;
+    const pD = {
+      x: pC.x + dx,
+      y: pC.y + dy
+    };
+    geometries.push({
+      type: "line",
+      start: pC,
+      end: pD
+    });
+    geometries.push({
+      type: "line",
+      start: pA,
+      end: pC
+    });
+    geometries.push({
+      type: "line",
+      start: pB,
+      end: pD
+    });
+    const left = Math.min(pC.x, pD.x);
+    const right = Math.max(pC.x, pD.x);
+    const top = Math.min(pC.y, pD.y);
+    const bottom = Math.max(pC.y, pD.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: left, y: top },
+      width: right - left,
+      height: bottom - top
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const pA = this.anchorToPixel(this._anchors[0], viewport);
+    const pB = this.anchorToPixel(this._anchors[1], viewport);
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pA || !pB || !pC) return false;
+    const dy = pB.y - pA.y;
+    const dx = pB.x - pA.x;
+    const pD = {
+      x: pC.x + dx,
+      y: pC.y + dy
+    };
+    if (distanceToLineSegment(point, pA, pB) <= _Projection.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pC, pD) <= _Projection.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pA, pC) <= _Projection.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pB, pD) <= _Projection.HIT_THRESHOLD) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _Projection(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._projectionOptions }
+    );
+  }
+  static create(id, pointA, pointB, pointC, style, options) {
+    return new _Projection(id, [pointA, pointB, pointC], style, options);
+  }
+};
+__publicField(_Projection, "REQUIRED_ANCHORS", 3);
+__publicField(_Projection, "HIT_THRESHOLD", 5);
+let Projection = _Projection;
+class TextAnnotationPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TextAnnotationPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TextAnnotationPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.textOptions;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 14) * pixelRatio;
+    const fontFamily = options.fontFamily ?? "sans-serif";
+    const fontWeight = options.fontWeight ?? "normal";
+    const padding = (options.padding ?? 8) * pixelRatio;
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    ctx.textAlign = options.textAlign ?? "left";
+    ctx.textBaseline = "middle";
+    const metrics = ctx.measureText(text);
+    const textWidth = metrics.width;
+    const textHeight = fontSize;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    let boxX = x2;
+    if (options.textAlign === "center") {
+      boxX = x2 - textWidth / 2;
+    } else if (options.textAlign === "right") {
+      boxX = x2 - textWidth;
+    }
+    if (options.backgroundColor) {
+      ctx.fillStyle = options.backgroundColor;
+      ctx.beginPath();
+      ctx.roundRect(
+        boxX - padding,
+        y2 - textHeight / 2 - padding,
+        textWidth + padding * 2,
+        textHeight + padding * 2,
+        4 * pixelRatio
+      );
+      ctx.fill();
+    }
+    if (options.borderColor) {
+      ctx.strokeStyle = options.borderColor;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.beginPath();
+      ctx.roundRect(
+        boxX - padding,
+        y2 - textHeight / 2 - padding,
+        textWidth + padding * 2,
+        textHeight + padding * 2,
+        4 * pixelRatio
+      );
+      ctx.stroke();
+    }
+    ctx.fillStyle = this._drawing.style.labelColor ?? "#000000";
+    ctx.fillText(text, x2, y2);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _TextAnnotation = class _TextAnnotation extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, fontFamily, fontWeight, textAlign, backgroundColor, borderColor, padding, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "text-annotation");
+    __publicField(this, "_textOptions");
+    this._textOptions = {
+      ...this._options,
+      text: text ?? "Text",
+      fontSize: fontSize ?? 14,
+      fontFamily: fontFamily ?? "sans-serif",
+      fontWeight: fontWeight ?? "normal",
+      textAlign: textAlign ?? "left",
+      backgroundColor: backgroundColor ?? "rgba(255, 255, 255, 0.9)",
+      borderColor: borderColor ?? this._style.lineColor,
+      padding: padding ?? 8
+    };
+  }
+  get textOptions() {
+    return this._textOptions;
+  }
+  setTextOptions(options) {
+    this._textOptions = { ...this._textOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._textOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._textOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _TextAnnotation.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new TextAnnotationPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    const textGeometry = {
+      type: "text",
+      position: p2,
+      text: this._textOptions.text ?? "",
+      font: `${this._textOptions.fontWeight} ${this._textOptions.fontSize}px ${this._textOptions.fontFamily}`,
+      color: this._style.labelColor,
+      align: this._textOptions.textAlign,
+      baseline: "middle"
+    };
+    return [textGeometry];
+  }
+  testHit(point, viewport) {
+    var _a2;
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const estimatedWidth = (((_a2 = this._textOptions.text) == null ? void 0 : _a2.length) ?? 0) * (this._textOptions.fontSize ?? 14) * 0.6;
+    const estimatedHeight = (this._textOptions.fontSize ?? 14) * 1.5;
+    const padding = this._textOptions.padding ?? 8;
+    return point.x >= p2.x - padding && point.x <= p2.x + estimatedWidth + padding && point.y >= p2.y - estimatedHeight / 2 - padding && point.y <= p2.y + estimatedHeight / 2 + padding;
+  }
+  clone(newId) {
+    return new _TextAnnotation(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._textOptions }
+    );
+  }
+  static create(id, position, text, style, options) {
+    return new _TextAnnotation(id, [position], style, { ...options, text });
+  }
+};
+__publicField(_TextAnnotation, "REQUIRED_ANCHORS", 1);
+__publicField(_TextAnnotation, "HIT_THRESHOLD", 10);
+let TextAnnotation = _TextAnnotation;
+class CalloutPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new CalloutPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class CalloutPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const target = this._drawing.anchorToPixel(anchors[0], viewport);
+    const boxPos = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!target || !boxPos) return;
+    const options = this._drawing.calloutOptions;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 12) * pixelRatio;
+    const fontFamily = options.fontFamily ?? "sans-serif";
+    const padding = (options.padding ?? 8) * pixelRatio;
+    ctx.font = `${fontSize}px ${fontFamily}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const metrics = ctx.measureText(text);
+    const textWidth = metrics.width;
+    const textHeight = fontSize;
+    const boxX = boxPos.x * pixelRatio;
+    const boxY = boxPos.y * pixelRatio;
+    const targetX = target.x * pixelRatio;
+    const targetY = target.y * pixelRatio;
+    const boxWidth = textWidth + padding * 2;
+    const boxHeight = textHeight + padding * 2;
+    ctx.strokeStyle = options.borderColor ?? "#FFC107";
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(
+      ctx,
+      { x: target.x, y: target.y },
+      { x: boxPos.x, y: boxPos.y },
+      pixelRatio
+    );
+    ctx.fillStyle = options.borderColor ?? "#FFC107";
+    ctx.beginPath();
+    ctx.arc(targetX, targetY, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = options.backgroundColor ?? "rgba(255, 255, 200, 0.95)";
+    ctx.beginPath();
+    ctx.roundRect(
+      boxX - padding,
+      boxY - boxHeight / 2,
+      boxWidth,
+      boxHeight,
+      4 * pixelRatio
+    );
+    ctx.fill();
+    ctx.strokeStyle = options.borderColor ?? "#FFC107";
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.stroke();
+    ctx.fillStyle = this._drawing.style.labelColor ?? "#000000";
+    ctx.fillText(text, boxX, boxY);
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Callout = class _Callout extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, fontFamily, backgroundColor, borderColor, padding, pointerSize, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "callout");
+    __publicField(this, "_calloutOptions");
+    this._calloutOptions = {
+      ...this._options,
+      text: text ?? "Callout",
+      fontSize: fontSize ?? 12,
+      fontFamily: fontFamily ?? "sans-serif",
+      backgroundColor: backgroundColor ?? "rgba(255, 255, 200, 0.95)",
+      borderColor: borderColor ?? "#FFC107",
+      padding: padding ?? 8,
+      pointerSize: pointerSize ?? 10
+    };
+  }
+  get calloutOptions() {
+    return this._calloutOptions;
+  }
+  setCalloutOptions(options) {
+    this._calloutOptions = { ...this._calloutOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._calloutOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._calloutOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _Callout.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new CalloutPaneView(this)];
+  }
+  computeGeometry(_viewport) {
+    return [];
+  }
+  testHit(point, viewport) {
+    var _a2;
+    if (!this.isValid()) return false;
+    const target = this.anchorToPixel(this._anchors[0], viewport);
+    const boxPos = this.anchorToPixel(this._anchors[1], viewport);
+    if (!target || !boxPos) return false;
+    const distToTarget = Math.sqrt(
+      Math.pow(point.x - target.x, 2) + Math.pow(point.y - target.y, 2)
+    );
+    if (distToTarget <= _Callout.HIT_THRESHOLD) return true;
+    const options = this._calloutOptions;
+    const estimatedWidth = (((_a2 = options.text) == null ? void 0 : _a2.length) ?? 0) * (options.fontSize ?? 12) * 0.6 + (options.padding ?? 8) * 2;
+    const estimatedHeight = (options.fontSize ?? 12) * 1.5 + (options.padding ?? 8) * 2;
+    return point.x >= boxPos.x && point.x <= boxPos.x + estimatedWidth && point.y >= boxPos.y - estimatedHeight / 2 && point.y <= boxPos.y + estimatedHeight / 2;
+  }
+  clone(newId) {
+    return new _Callout(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._calloutOptions }
+    );
+  }
+  static create(id, target, boxPosition, text, style, options) {
+    return new _Callout(id, [target, boxPosition], style, { ...options, text });
+  }
+};
+__publicField(_Callout, "REQUIRED_ANCHORS", 2);
+__publicField(_Callout, "HIT_THRESHOLD", 10);
+let Callout = _Callout;
+class BrushPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new BrushPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class BrushPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const points = [];
+    for (const anchor of anchors) {
+      const p2 = this._drawing.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return;
+    const options = this._drawing.brushOptions;
+    const brushSize = (options.brushSize ?? 3) * pixelRatio;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.lineWidth = brushSize;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+    for (let i = 1; i < points.length - 1; i++) {
+      ctx.quadraticCurveTo(
+        points[i].x * pixelRatio,
+        points[i].y * pixelRatio,
+        (points[i].x + points[i + 1].x) / 2 * pixelRatio,
+        (points[i].y + points[i + 1].y) / 2 * pixelRatio
+      );
+    }
+    if (points.length > 1) {
+      ctx.lineTo(
+        points[points.length - 1].x * pixelRatio,
+        points[points.length - 1].y * pixelRatio
+      );
+    }
+    ctx.stroke();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = [
+        { index: 0, x: points[0].x, y: points[0].y, radius: 6 },
+        { index: points.length - 1, x: points[points.length - 1].x, y: points[points.length - 1].y, radius: 6 }
+      ];
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Brush = class _Brush extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { brushSize, smoothing, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "brush");
+    __publicField(this, "_brushOptions");
+    this._brushOptions = {
+      ...this._options,
+      brushSize: brushSize ?? 3,
+      smoothing: smoothing ?? 0.5
+    };
+  }
+  get brushOptions() {
+    return this._brushOptions;
+  }
+  setBrushOptions(options) {
+    this._brushOptions = { ...this._brushOptions, ...options };
+    this.requestUpdate();
+  }
+  /**
+   * Add a point to the brush path
+   */
+  addPoint(anchor) {
+    this._anchors.push(anchor);
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Brush.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new BrushPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points,
+      closed: false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    for (let i = 0; i < points.length - 1; i++) {
+      const dist = distanceToLineSegment(point, points[i], points[i + 1]);
+      if (dist <= _Brush.HIT_THRESHOLD + (this._brushOptions.brushSize ?? 3)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _Brush(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._brushOptions }
+    );
+  }
+  static create(id, points, style, options) {
+    return new _Brush(id, points, style, options);
+  }
+};
+__publicField(_Brush, "REQUIRED_ANCHORS", 2);
+__publicField(_Brush, "HIT_THRESHOLD", 10);
+let Brush = _Brush;
+class HighlighterPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new HighlighterPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "bottom";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class HighlighterPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const options = this._drawing.highlighterOptions;
+    const highlighterWidth = options.highlighterWidth ?? 20;
+    const opacity = options.opacity ?? 0.4;
+    const points = [];
+    for (const anchor of this._drawing.anchors) {
+      const p2 = this._drawing.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return;
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.strokeStyle = this._drawing.style.lineColor || "#FFEB3B";
+    ctx.lineWidth = highlighterWidth * pixelRatio;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(points[i].x * pixelRatio, points[i].y * pixelRatio);
+    }
+    ctx.stroke();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Highlighter = class _Highlighter extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { highlighterWidth, opacity, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "highlighter");
+    __publicField(this, "_highlighterOptions");
+    this._highlighterOptions = {
+      ...this._options,
+      highlighterWidth: highlighterWidth ?? 20,
+      opacity: opacity ?? 0.4
+    };
+  }
+  get highlighterOptions() {
+    return this._highlighterOptions;
+  }
+  setHighlighterOptions(options) {
+    this._highlighterOptions = { ...this._highlighterOptions, ...options };
+    this.requestUpdate();
+  }
+  /**
+   * Add a point to the highlighter path
+   */
+  addPoint(anchor) {
+    this._anchors.push(anchor);
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Highlighter.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new HighlighterPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points,
+      closed: false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    for (let i = 0; i < points.length - 1; i++) {
+      const dist = distanceToLineSegment(point, points[i], points[i + 1]);
+      if (dist <= _Highlighter.HIT_THRESHOLD + (this._highlighterOptions.highlighterWidth ?? 20) / 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _Highlighter(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._highlighterOptions }
+    );
+  }
+  static create(id, points, style, options) {
+    return new _Highlighter(id, points, style, options);
+  }
+};
+__publicField(_Highlighter, "REQUIRED_ANCHORS", 2);
+__publicField(_Highlighter, "HIT_THRESHOLD", 15);
+let Highlighter = _Highlighter;
+class ArrowMarkerPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ArrowMarkerPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ArrowMarkerPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const vertices = this._drawing.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return;
+    const options = this._drawing.arrowOptions;
+    const style = this._drawing.style;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(vertices[0].x * pixelRatio, vertices[0].y * pixelRatio);
+    for (let i = 1; i < vertices.length; i++) {
+      ctx.lineTo(vertices[i].x * pixelRatio, vertices[i].y * pixelRatio);
+    }
+    ctx.closePath();
+    if (options.filled) {
+      ctx.fillStyle = style.lineColor;
+      ctx.fill();
+    }
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = style.lineWidth * pixelRatio;
+    ctx.stroke();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _ArrowMarker = class _ArrowMarker extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { direction, size: size2, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "arrow-marker");
+    __publicField(this, "_arrowOptions");
+    this._arrowOptions = {
+      ...this._options,
+      direction: direction ?? "up",
+      size: size2 ?? 20,
+      filled: filled ?? true
+    };
+  }
+  get arrowOptions() {
+    return this._arrowOptions;
+  }
+  setArrowOptions(options) {
+    this._arrowOptions = { ...this._arrowOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ArrowMarker.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ArrowMarkerPaneView(this)];
+  }
+  /**
+   * Get arrow vertices based on position and direction
+   */
+  getArrowVertices(viewport) {
+    if (!this.isValid()) return null;
+    const anchor = this.anchorToPixel(this._anchors[0], viewport);
+    if (!anchor) return null;
+    const size2 = this._arrowOptions.size ?? 20;
+    const direction = this._arrowOptions.direction ?? "up";
+    const halfBase = size2 * 0.5;
+    const height = size2;
+    switch (direction) {
+      case "up":
+        return [
+          { x: anchor.x, y: anchor.y - height / 2 },
+          // tip
+          { x: anchor.x - halfBase, y: anchor.y + height / 2 },
+          // bottom left
+          { x: anchor.x + halfBase, y: anchor.y + height / 2 }
+          // bottom right
+        ];
+      case "down":
+        return [
+          { x: anchor.x, y: anchor.y + height / 2 },
+          // tip
+          { x: anchor.x - halfBase, y: anchor.y - height / 2 },
+          // top left
+          { x: anchor.x + halfBase, y: anchor.y - height / 2 }
+          // top right
+        ];
+      case "left":
+        return [
+          { x: anchor.x - height / 2, y: anchor.y },
+          // tip
+          { x: anchor.x + height / 2, y: anchor.y - halfBase },
+          // top right
+          { x: anchor.x + height / 2, y: anchor.y + halfBase }
+          // bottom right
+        ];
+      case "right":
+        return [
+          { x: anchor.x + height / 2, y: anchor.y },
+          // tip
+          { x: anchor.x - height / 2, y: anchor.y - halfBase },
+          // top left
+          { x: anchor.x - height / 2, y: anchor.y + halfBase }
+          // bottom left
+        ];
+      default:
+        return null;
+    }
+  }
+  computeGeometry(viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices) return [];
+    return [{
+      type: "polygon",
+      points: vertices,
+      closed: true
+    }];
+  }
+  testHit(point, viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return false;
+    return this.pointInTriangle(point, vertices[0], vertices[1], vertices[2]);
+  }
+  pointInTriangle(p2, v1, v2, v3) {
+    const sign = (p1, p22, p3) => {
+      return (p1.x - p3.x) * (p22.y - p3.y) - (p22.x - p3.x) * (p1.y - p3.y);
+    };
+    const d1 = sign(p2, v1, v2);
+    const d2 = sign(p2, v2, v3);
+    const d3 = sign(p2, v3, v1);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+  clone(newId) {
+    return new _ArrowMarker(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._arrowOptions }
+    );
+  }
+  static create(id, position, style, options) {
+    return new _ArrowMarker(id, [position], style, options);
+  }
+};
+__publicField(_ArrowMarker, "REQUIRED_ANCHORS", 1);
+__publicField(_ArrowMarker, "HIT_THRESHOLD", 10);
+let ArrowMarker = _ArrowMarker;
+class ArrowMarkUpPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ArrowMarkUpPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ArrowMarkUpPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const vertices = this._drawing.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return;
+    const style = this._drawing.style;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(vertices[0].x * pixelRatio, vertices[0].y * pixelRatio);
+    for (let i = 1; i < vertices.length; i++) {
+      ctx.lineTo(vertices[i].x * pixelRatio, vertices[i].y * pixelRatio);
+    }
+    ctx.closePath();
+    ctx.fillStyle = style.lineColor;
+    ctx.fill();
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.stroke();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _ArrowMarkUp = class _ArrowMarkUp extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { size: size2, ...baseOptions } = options;
+    const defaultStyle = {
+      lineColor: "#26a69a",
+      ...style
+    };
+    super(id, anchors, defaultStyle, baseOptions);
+    __publicField(this, "type", "arrow-mark-up");
+    __publicField(this, "_arrowOptions");
+    this._arrowOptions = {
+      ...this._options,
+      size: size2 ?? 16
+    };
+  }
+  get arrowOptions() {
+    return this._arrowOptions;
+  }
+  setArrowOptions(options) {
+    this._arrowOptions = { ...this._arrowOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ArrowMarkUp.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ArrowMarkUpPaneView(this)];
+  }
+  /**
+   * Get arrow vertices (always points up)
+   */
+  getArrowVertices(viewport) {
+    if (!this.isValid()) return null;
+    const anchor = this.anchorToPixel(this._anchors[0], viewport);
+    if (!anchor) return null;
+    const size2 = this._arrowOptions.size ?? 16;
+    const halfBase = size2 * 0.6;
+    const height = size2;
+    return [
+      { x: anchor.x, y: anchor.y - height },
+      // tip (top)
+      { x: anchor.x - halfBase, y: anchor.y },
+      // bottom left
+      { x: anchor.x + halfBase, y: anchor.y }
+      // bottom right
+    ];
+  }
+  computeGeometry(viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices) return [];
+    return [{
+      type: "polygon",
+      points: vertices,
+      closed: true
+    }];
+  }
+  testHit(point, viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return false;
+    return this.pointInTriangle(point, vertices[0], vertices[1], vertices[2]);
+  }
+  pointInTriangle(p2, v1, v2, v3) {
+    const sign = (p1, p22, p3) => {
+      return (p1.x - p3.x) * (p22.y - p3.y) - (p22.x - p3.x) * (p1.y - p3.y);
+    };
+    const d1 = sign(p2, v1, v2);
+    const d2 = sign(p2, v2, v3);
+    const d3 = sign(p2, v3, v1);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+  clone(newId) {
+    return new _ArrowMarkUp(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._arrowOptions }
+    );
+  }
+  static create(id, position, style, options) {
+    return new _ArrowMarkUp(id, [position], style, options);
+  }
+};
+__publicField(_ArrowMarkUp, "REQUIRED_ANCHORS", 1);
+__publicField(_ArrowMarkUp, "HIT_THRESHOLD", 10);
+let ArrowMarkUp = _ArrowMarkUp;
+class ArrowMarkDownPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ArrowMarkDownPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ArrowMarkDownPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const vertices = this._drawing.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return;
+    const style = this._drawing.style;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(vertices[0].x * pixelRatio, vertices[0].y * pixelRatio);
+    for (let i = 1; i < vertices.length; i++) {
+      ctx.lineTo(vertices[i].x * pixelRatio, vertices[i].y * pixelRatio);
+    }
+    ctx.closePath();
+    ctx.fillStyle = style.lineColor;
+    ctx.fill();
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.stroke();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _ArrowMarkDown = class _ArrowMarkDown extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { size: size2, ...baseOptions } = options;
+    const defaultStyle = {
+      lineColor: "#ef5350",
+      ...style
+    };
+    super(id, anchors, defaultStyle, baseOptions);
+    __publicField(this, "type", "arrow-mark-down");
+    __publicField(this, "_arrowOptions");
+    this._arrowOptions = {
+      ...this._options,
+      size: size2 ?? 16
+    };
+  }
+  get arrowOptions() {
+    return this._arrowOptions;
+  }
+  setArrowOptions(options) {
+    this._arrowOptions = { ...this._arrowOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _ArrowMarkDown.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ArrowMarkDownPaneView(this)];
+  }
+  /**
+   * Get arrow vertices (always points down)
+   */
+  getArrowVertices(viewport) {
+    if (!this.isValid()) return null;
+    const anchor = this.anchorToPixel(this._anchors[0], viewport);
+    if (!anchor) return null;
+    const size2 = this._arrowOptions.size ?? 16;
+    const halfBase = size2 * 0.6;
+    const height = size2;
+    return [
+      { x: anchor.x, y: anchor.y + height },
+      // tip (bottom)
+      { x: anchor.x - halfBase, y: anchor.y },
+      // top left
+      { x: anchor.x + halfBase, y: anchor.y }
+      // top right
+    ];
+  }
+  computeGeometry(viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices) return [];
+    return [{
+      type: "polygon",
+      points: vertices,
+      closed: true
+    }];
+  }
+  testHit(point, viewport) {
+    const vertices = this.getArrowVertices(viewport);
+    if (!vertices || vertices.length < 3) return false;
+    return this.pointInTriangle(point, vertices[0], vertices[1], vertices[2]);
+  }
+  pointInTriangle(p2, v1, v2, v3) {
+    const sign = (p1, p22, p3) => {
+      return (p1.x - p3.x) * (p22.y - p3.y) - (p22.x - p3.x) * (p1.y - p3.y);
+    };
+    const d1 = sign(p2, v1, v2);
+    const d2 = sign(p2, v2, v3);
+    const d3 = sign(p2, v3, v1);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+  clone(newId) {
+    return new _ArrowMarkDown(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._arrowOptions }
+    );
+  }
+  static create(id, position, style, options) {
+    return new _ArrowMarkDown(id, [position], style, options);
+  }
+};
+__publicField(_ArrowMarkDown, "REQUIRED_ANCHORS", 1);
+__publicField(_ArrowMarkDown, "HIT_THRESHOLD", 10);
+let ArrowMarkDown = _ArrowMarkDown;
+class AnchoredTextPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new AnchoredTextPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class AnchoredTextPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const anchorPos = this._drawing.anchorToPixel(anchors[0], viewport);
+    const textPos = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!anchorPos || !textPos) return;
+    const options = this._drawing.textOptions;
+    const style = this._drawing.style;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 12) * pixelRatio;
+    const fontFamily = options.fontFamily ?? "sans-serif";
+    const fontWeight = options.fontWeight ?? "normal";
+    const padding = 6 * pixelRatio;
+    ctx.save();
+    if (options.showConnector) {
+      ctx.strokeStyle = style.lineColor;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(anchorPos.x * pixelRatio, anchorPos.y * pixelRatio);
+      ctx.lineTo(textPos.x * pixelRatio, textPos.y * pixelRatio);
+      ctx.stroke();
+      ctx.fillStyle = style.lineColor;
+      ctx.beginPath();
+      ctx.arc(anchorPos.x * pixelRatio, anchorPos.y * pixelRatio, 4 * pixelRatio, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    ctx.textAlign = options.textAlign ?? "left";
+    ctx.textBaseline = "middle";
+    const metrics = ctx.measureText(text);
+    const textWidth = metrics.width;
+    const textHeight = fontSize;
+    const x2 = textPos.x * pixelRatio;
+    const y2 = textPos.y * pixelRatio;
+    let boxX = x2;
+    if (options.textAlign === "center") {
+      boxX = x2 - textWidth / 2;
+    } else if (options.textAlign === "right") {
+      boxX = x2 - textWidth;
+    }
+    ctx.fillStyle = "rgba(30, 34, 45, 0.95)";
+    ctx.beginPath();
+    ctx.roundRect(
+      boxX - padding,
+      y2 - textHeight / 2 - padding,
+      textWidth + padding * 2,
+      textHeight + padding * 2,
+      3 * pixelRatio
+    );
+    ctx.fill();
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.stroke();
+    ctx.fillStyle = style.labelColor ?? "#FFFFFF";
+    ctx.fillText(text, x2, y2);
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _AnchoredText = class _AnchoredText extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, fontFamily, fontWeight, textAlign, showConnector, connectorLength, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "anchored-text");
+    __publicField(this, "_textOptions");
+    this._textOptions = {
+      ...this._options,
+      text: text ?? "Anchored Text",
+      fontSize: fontSize ?? 12,
+      fontFamily: fontFamily ?? "sans-serif",
+      fontWeight: fontWeight ?? "normal",
+      textAlign: textAlign ?? "left",
+      showConnector: showConnector ?? true,
+      connectorLength: connectorLength ?? 30
+    };
+  }
+  get textOptions() {
+    return this._textOptions;
+  }
+  setTextOptions(options) {
+    this._textOptions = { ...this._textOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._textOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._textOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _AnchoredText.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new AnchoredTextPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const textPos = this.anchorToPixel(this._anchors[1], viewport);
+    if (!textPos) return [];
+    const textGeometry = {
+      type: "text",
+      position: textPos,
+      text: this._textOptions.text ?? "",
+      font: `${this._textOptions.fontWeight} ${this._textOptions.fontSize}px ${this._textOptions.fontFamily}`,
+      color: this._style.labelColor,
+      align: this._textOptions.textAlign,
+      baseline: "middle"
+    };
+    return [textGeometry];
+  }
+  testHit(point, viewport) {
+    var _a2;
+    if (!this.isValid()) return false;
+    const anchorPos = this.anchorToPixel(this._anchors[0], viewport);
+    if (anchorPos) {
+      const dx = point.x - anchorPos.x;
+      const dy = point.y - anchorPos.y;
+      if (Math.sqrt(dx * dx + dy * dy) <= _AnchoredText.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    const textPos = this.anchorToPixel(this._anchors[1], viewport);
+    if (!textPos) return false;
+    const estimatedWidth = (((_a2 = this._textOptions.text) == null ? void 0 : _a2.length) ?? 0) * (this._textOptions.fontSize ?? 12) * 0.6;
+    const estimatedHeight = (this._textOptions.fontSize ?? 12) * 1.5;
+    const padding = 6;
+    return point.x >= textPos.x - padding && point.x <= textPos.x + estimatedWidth + padding && point.y >= textPos.y - estimatedHeight / 2 - padding && point.y <= textPos.y + estimatedHeight / 2 + padding;
+  }
+  clone(newId) {
+    return new _AnchoredText(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._textOptions }
+    );
+  }
+  static create(id, anchorPoint, textPoint, text, style, options) {
+    return new _AnchoredText(id, [anchorPoint, textPoint], style, { ...options, text });
+  }
+};
+__publicField(_AnchoredText, "REQUIRED_ANCHORS", 2);
+__publicField(_AnchoredText, "HIT_THRESHOLD", 10);
+let AnchoredText = _AnchoredText;
+class NotePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new NotePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class NotePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.noteOptions;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const backgroundColor = options.backgroundColor ?? "#FFEB3B";
+    const iconColor = options.iconColor ?? "#000000";
+    const width = (options.width ?? 120) * pixelRatio;
+    const padding = 8 * pixelRatio;
+    const iconSize = 16 * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    ctx.font = `${fontSize}px sans-serif`;
+    const lines = this.wrapText(ctx, text, width - padding * 2 - (options.showIcon ? iconSize + padding : 0));
+    const lineHeight = fontSize * 1.3;
+    const contentHeight = Math.max(lines.length * lineHeight, iconSize);
+    const totalHeight = contentHeight + padding * 2;
+    ctx.fillStyle = backgroundColor;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 + width - 10 * pixelRatio, y2);
+    ctx.lineTo(x2 + width, y2 + 10 * pixelRatio);
+    ctx.lineTo(x2 + width, y2 + totalHeight);
+    ctx.lineTo(x2, y2 + totalHeight);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = this.darkenColor(backgroundColor, 0.2);
+    ctx.beginPath();
+    ctx.moveTo(x2 + width - 10 * pixelRatio, y2);
+    ctx.lineTo(x2 + width - 10 * pixelRatio, y2 + 10 * pixelRatio);
+    ctx.lineTo(x2 + width, y2 + 10 * pixelRatio);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = this.darkenColor(backgroundColor, 0.3);
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 + width - 10 * pixelRatio, y2);
+    ctx.lineTo(x2 + width, y2 + 10 * pixelRatio);
+    ctx.lineTo(x2 + width, y2 + totalHeight);
+    ctx.lineTo(x2, y2 + totalHeight);
+    ctx.closePath();
+    ctx.stroke();
+    let textX = x2 + padding;
+    if (options.showIcon) {
+      ctx.fillStyle = iconColor;
+      ctx.font = `bold ${iconSize}px sans-serif`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText("📝", x2 + padding, y2 + padding);
+      textX = x2 + padding + iconSize + padding / 2;
+    }
+    ctx.fillStyle = iconColor;
+    ctx.font = `${fontSize}px sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], textX, y2 + padding + i * lineHeight);
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  wrapText(ctx, text, maxWidth) {
+    const words = text.split(" ");
+    const lines = [];
+    let currentLine = "";
+    for (const word of words) {
+      const testLine = currentLine ? `${currentLine} ${word}` : word;
+      const metrics = ctx.measureText(testLine);
+      if (metrics.width > maxWidth && currentLine) {
+        lines.push(currentLine);
+        currentLine = word;
+      } else {
+        currentLine = testLine;
+      }
+    }
+    if (currentLine) {
+      lines.push(currentLine);
+    }
+    return lines.length > 0 ? lines : [""];
+  }
+  darkenColor(hex, amount) {
+    let r2 = parseInt(hex.slice(1, 3), 16);
+    let g2 = parseInt(hex.slice(3, 5), 16);
+    let b2 = parseInt(hex.slice(5, 7), 16);
+    r2 = Math.floor(r2 * (1 - amount));
+    g2 = Math.floor(g2 * (1 - amount));
+    b2 = Math.floor(b2 * (1 - amount));
+    return `#${r2.toString(16).padStart(2, "0")}${g2.toString(16).padStart(2, "0")}${b2.toString(16).padStart(2, "0")}`;
+  }
+}
+const _Note = class _Note extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, backgroundColor, iconColor, width, showIcon, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "note");
+    __publicField(this, "_noteOptions");
+    this._noteOptions = {
+      ...this._options,
+      text: text ?? "Note",
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "#FFEB3B",
+      iconColor: iconColor ?? "#000000",
+      width: width ?? 120,
+      showIcon: showIcon ?? true
+    };
+  }
+  get noteOptions() {
+    return this._noteOptions;
+  }
+  setNoteOptions(options) {
+    this._noteOptions = { ...this._noteOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._noteOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._noteOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _Note.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new NotePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const width = this._noteOptions.width ?? 120;
+    const height = 60;
+    return point.x >= p2.x && point.x <= p2.x + width && point.y >= p2.y && point.y <= p2.y + height;
+  }
+  clone(newId) {
+    return new _Note(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._noteOptions }
+    );
+  }
+  static create(id, position, text, style, options) {
+    return new _Note(id, [position], style, { ...options, text });
+  }
+};
+__publicField(_Note, "REQUIRED_ANCHORS", 1);
+__publicField(_Note, "HIT_THRESHOLD", 15);
+let Note = _Note;
+class PriceNotePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PriceNotePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PriceNotePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.noteOptions;
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const backgroundColor = options.backgroundColor ?? "rgba(30, 34, 45, 0.95)";
+    const priceColor = options.priceColor ?? "#26a69a";
+    const noteColor = options.noteColor ?? "#d1d4dc";
+    const padding = 6 * pixelRatio;
+    const markerSize = 6 * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    const lines = [];
+    if (options.showPrice) {
+      lines.push({ text: `$${formatPrice(anchor.price)}`, color: priceColor });
+    }
+    if (options.note) {
+      lines.push({ text: options.note, color: noteColor });
+    }
+    if (lines.length === 0) {
+      lines.push({ text: `$${formatPrice(anchor.price)}`, color: priceColor });
+    }
+    ctx.font = `${fontSize}px sans-serif`;
+    let maxWidth = 0;
+    for (const line of lines) {
+      const metrics = ctx.measureText(line.text);
+      maxWidth = Math.max(maxWidth, metrics.width);
+    }
+    const lineHeight = fontSize * 1.3;
+    const boxWidth = maxWidth + padding * 2 + markerSize + padding;
+    const boxHeight = lines.length * lineHeight + padding * 2;
+    ctx.fillStyle = priceColor;
+    ctx.beginPath();
+    ctx.arc(x2, y2, markerSize / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = priceColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.beginPath();
+    ctx.moveTo(x2 + markerSize / 2, y2);
+    ctx.lineTo(x2 + markerSize + padding / 2, y2);
+    ctx.stroke();
+    const boxX = x2 + markerSize + padding;
+    const boxY = y2 - boxHeight / 2;
+    ctx.fillStyle = backgroundColor;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 3 * pixelRatio);
+    ctx.fill();
+    ctx.strokeStyle = priceColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.stroke();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillStyle = lines[i].color;
+      ctx.font = i === 0 ? `bold ${fontSize}px sans-serif` : `${fontSize}px sans-serif`;
+      ctx.fillText(
+        lines[i].text,
+        boxX + padding,
+        boxY + padding + lineHeight * (i + 0.5)
+      );
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _PriceNote = class _PriceNote extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { note, showPrice, showTime, fontSize, backgroundColor, priceColor, noteColor, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "price-note");
+    __publicField(this, "_noteOptions");
+    this._noteOptions = {
+      ...this._options,
+      note: note ?? "",
+      showPrice: showPrice ?? true,
+      showTime: showTime ?? false,
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "rgba(30, 34, 45, 0.95)",
+      priceColor: priceColor ?? "#26a69a",
+      noteColor: noteColor ?? "#d1d4dc"
+    };
+  }
+  get noteOptions() {
+    return this._noteOptions;
+  }
+  setNoteOptions(options) {
+    this._noteOptions = { ...this._noteOptions, ...options };
+    this.requestUpdate();
+  }
+  setNote(note) {
+    this._noteOptions.note = note;
+    this.requestUpdate();
+  }
+  getNote() {
+    return this._noteOptions.note ?? "";
+  }
+  getPrice() {
+    var _a2;
+    return ((_a2 = this._anchors[0]) == null ? void 0 : _a2.price) ?? 0;
+  }
+  isValid() {
+    return this._anchors.length >= _PriceNote.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PriceNotePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const width = 80;
+    const height = 40;
+    return point.x >= p2.x - 10 && point.x <= p2.x + width && point.y >= p2.y - height / 2 && point.y <= p2.y + height / 2;
+  }
+  clone(newId) {
+    return new _PriceNote(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._noteOptions }
+    );
+  }
+  static create(id, position, note, style, options) {
+    return new _PriceNote(id, [position], style, { ...options, note });
+  }
+};
+__publicField(_PriceNote, "REQUIRED_ANCHORS", 1);
+__publicField(_PriceNote, "HIT_THRESHOLD", 10);
+let PriceNote = _PriceNote;
+class PriceLabelPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PriceLabelPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PriceLabelPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio, bitmapSize } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.labelOptions;
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const backgroundColor = options.backgroundColor ?? "#2962FF";
+    const textColor = options.textColor ?? "#FFFFFF";
+    const decimals = options.decimals;
+    const padding = 4 * pixelRatio;
+    const arrowSize = 6 * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    const chartWidth = bitmapSize.width;
+    ctx.save();
+    ctx.strokeStyle = backgroundColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.setLineDash([4 * pixelRatio, 2 * pixelRatio]);
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(chartWidth, y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const priceText = `$${formatPrice(anchor.price, decimals)}`;
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    const textMetrics = ctx.measureText(priceText);
+    const textWidth = textMetrics.width;
+    const labelWidth = textWidth + padding * 2;
+    const labelHeight = fontSize + padding * 2;
+    const labelX = chartWidth - labelWidth - 2 * pixelRatio;
+    const labelY = y2 - labelHeight / 2;
+    ctx.fillStyle = backgroundColor;
+    ctx.beginPath();
+    if (options.showArrow) {
+      ctx.moveTo(labelX, labelY);
+      ctx.lineTo(labelX + labelWidth, labelY);
+      ctx.lineTo(labelX + labelWidth, labelY + labelHeight);
+      ctx.lineTo(labelX, labelY + labelHeight);
+      ctx.lineTo(labelX - arrowSize, y2);
+      ctx.closePath();
+    } else {
+      ctx.roundRect(labelX, labelY, labelWidth, labelHeight, 2 * pixelRatio);
+    }
+    ctx.fill();
+    ctx.fillStyle = textColor;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(priceText, labelX + labelWidth / 2, y2);
+    ctx.fillStyle = backgroundColor;
+    ctx.beginPath();
+    ctx.arc(x2, y2, 4 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _PriceLabel = class _PriceLabel extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { fontSize, backgroundColor, textColor, showArrow, arrowDirection, decimals, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "price-label");
+    __publicField(this, "_labelOptions");
+    this._labelOptions = {
+      ...this._options,
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "#2962FF",
+      textColor: textColor ?? "#FFFFFF",
+      showArrow: showArrow ?? true,
+      arrowDirection: arrowDirection ?? "left",
+      decimals: decimals ?? 2
+    };
+  }
+  get labelOptions() {
+    return this._labelOptions;
+  }
+  setLabelOptions(options) {
+    this._labelOptions = { ...this._labelOptions, ...options };
+    this.requestUpdate();
+  }
+  getPrice() {
+    var _a2;
+    return ((_a2 = this._anchors[0]) == null ? void 0 : _a2.price) ?? 0;
+  }
+  isValid() {
+    return this._anchors.length >= _PriceLabel.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PriceLabelPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const lineThreshold = 5;
+    if (Math.abs(point.y - p2.y) <= lineThreshold && point.x >= p2.x) {
+      return true;
+    }
+    const labelWidth = 70;
+    const labelHeight = 20;
+    return point.x >= viewport.width - labelWidth - 10 && point.x <= viewport.width && point.y >= p2.y - labelHeight / 2 && point.y <= p2.y + labelHeight / 2;
+  }
+  clone(newId) {
+    return new _PriceLabel(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._labelOptions }
+    );
+  }
+  static create(id, position, style, options) {
+    return new _PriceLabel(id, [position], style, options);
+  }
+};
+__publicField(_PriceLabel, "REQUIRED_ANCHORS", 1);
+__publicField(_PriceLabel, "HIT_THRESHOLD", 10);
+let PriceLabel = _PriceLabel;
+class FlagMarkPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new FlagMarkPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class FlagMarkPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.flagOptions;
+    const color = this._drawing.getFlagColor();
+    const size2 = (options.size ?? 20) * pixelRatio;
+    const poleHeight = size2 * 1.5;
+    const flagWidth = size2;
+    const flagHeight = size2 * 0.6;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 * pixelRatio;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2, y2 - poleHeight);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2 - poleHeight);
+    ctx.lineTo(x2 + flagWidth, y2 - poleHeight + flagHeight / 2);
+    ctx.lineTo(x2, y2 - poleHeight + flagHeight);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x2, y2, 3 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    const label = options.label;
+    if (label) {
+      const fontSize = 10 * pixelRatio;
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const textMetrics = ctx.measureText(label);
+      const labelPadding = 3 * pixelRatio;
+      const labelWidth = textMetrics.width + labelPadding * 2;
+      const labelHeight = fontSize + labelPadding * 2;
+      const labelX = x2 + flagWidth / 2;
+      const labelY = y2 - poleHeight - labelHeight / 2 - 2 * pixelRatio;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+      ctx.beginPath();
+      ctx.roundRect(
+        labelX - labelWidth / 2,
+        labelY - labelHeight / 2,
+        labelWidth,
+        labelHeight,
+        2 * pixelRatio
+      );
+      ctx.fill();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillText(label, labelX, labelY);
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _FlagMark = class _FlagMark extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { flagColor, customColor, label, size: size2, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "flag-mark");
+    __publicField(this, "_flagOptions");
+    this._flagOptions = {
+      ...this._options,
+      flagColor: flagColor ?? "red",
+      customColor: customColor ?? "#FF0000",
+      label: label ?? "",
+      size: size2 ?? 20
+    };
+  }
+  get flagOptions() {
+    return this._flagOptions;
+  }
+  setFlagOptions(options) {
+    this._flagOptions = { ...this._flagOptions, ...options };
+    this.requestUpdate();
+  }
+  getFlagColor() {
+    const colors = {
+      red: "#ef5350",
+      green: "#26a69a",
+      blue: "#2196F3",
+      yellow: "#FFEB3B",
+      purple: "#9C27B0",
+      custom: this._flagOptions.customColor ?? "#FF0000"
+    };
+    return colors[this._flagOptions.flagColor ?? "red"];
+  }
+  setLabel(label) {
+    this._flagOptions.label = label;
+    this.requestUpdate();
+  }
+  getLabel() {
+    return this._flagOptions.label ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _FlagMark.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new FlagMarkPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const size2 = this._flagOptions.size ?? 20;
+    return point.x >= p2.x - 5 && point.x <= p2.x + size2 + 5 && point.y >= p2.y - size2 * 1.5 && point.y <= p2.y + 5;
+  }
+  clone(newId) {
+    return new _FlagMark(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._flagOptions }
+    );
+  }
+  static create(id, position, flagColor, label, style, options) {
+    return new _FlagMark(id, [position], style, { ...options, flagColor, label });
+  }
+};
+__publicField(_FlagMark, "REQUIRED_ANCHORS", 1);
+__publicField(_FlagMark, "HIT_THRESHOLD", 15);
+let FlagMark = _FlagMark;
+class PinPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PinPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PinPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.pinOptions;
+    const color = options.color ?? "#E91E63";
+    const size2 = (options.size ?? 24) * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    const headRadius = size2 * 0.4;
+    const headCenterY = y2 - size2;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.bezierCurveTo(
+      x2 - headRadius * 1.2,
+      y2 - size2 * 0.5,
+      x2 - headRadius,
+      headCenterY,
+      x2,
+      headCenterY - headRadius
+    );
+    ctx.bezierCurveTo(
+      x2 + headRadius,
+      headCenterY,
+      x2 + headRadius * 1.2,
+      y2 - size2 * 0.5,
+      x2,
+      y2
+    );
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#FFFFFF";
+    ctx.beginPath();
+    ctx.arc(x2, headCenterY, headRadius * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    const label = options.label;
+    if (label) {
+      const fontSize = 10 * pixelRatio;
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      const textMetrics = ctx.measureText(label);
+      const labelPadding = 3 * pixelRatio;
+      const labelWidth = textMetrics.width + labelPadding * 2;
+      const labelHeight = fontSize + labelPadding * 2;
+      const labelX = x2;
+      const labelY = headCenterY - headRadius - 4 * pixelRatio;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+      ctx.beginPath();
+      ctx.roundRect(
+        labelX - labelWidth / 2,
+        labelY - labelHeight,
+        labelWidth,
+        labelHeight,
+        2 * pixelRatio
+      );
+      ctx.fill();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillText(label, labelX, labelY - labelPadding);
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Pin = class _Pin extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { color, size: size2, label, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "pin");
+    __publicField(this, "_pinOptions");
+    this._pinOptions = {
+      ...this._options,
+      color: color ?? "#E91E63",
+      size: size2 ?? 24,
+      label: label ?? ""
+    };
+  }
+  get pinOptions() {
+    return this._pinOptions;
+  }
+  setPinOptions(options) {
+    this._pinOptions = { ...this._pinOptions, ...options };
+    this.requestUpdate();
+  }
+  setLabel(label) {
+    this._pinOptions.label = label;
+    this.requestUpdate();
+  }
+  getLabel() {
+    return this._pinOptions.label ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _Pin.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PinPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const size2 = this._pinOptions.size ?? 24;
+    return point.x >= p2.x - size2 / 2 && point.x <= p2.x + size2 / 2 && point.y >= p2.y - size2 * 1.5 && point.y <= p2.y;
+  }
+  clone(newId) {
+    return new _Pin(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pinOptions }
+    );
+  }
+  static create(id, position, style, options) {
+    return new _Pin(id, [position], style, options);
+  }
+};
+__publicField(_Pin, "REQUIRED_ANCHORS", 1);
+__publicField(_Pin, "HIT_THRESHOLD", 15);
+let Pin = _Pin;
+class CommentPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new CommentPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class CommentPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.commentOptions;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const bgColor = options.backgroundColor ?? "#2962FF";
+    const textColor = options.textColor ?? "#FFFFFF";
+    const padding = 8 * pixelRatio;
+    const borderRadius = 6 * pixelRatio;
+    const tailSize = 8 * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    ctx.font = `${fontSize}px sans-serif`;
+    const lines = this.wrapText(ctx, text, 120 * pixelRatio);
+    const lineHeight = fontSize * 1.3;
+    const contentHeight = lines.length * lineHeight;
+    const maxLineWidth = Math.max(...lines.map((l2) => ctx.measureText(l2).width));
+    const boxWidth = maxLineWidth + padding * 2;
+    const boxHeight = contentHeight + padding * 2;
+    const bubbleX = x2;
+    const bubbleY = y2 - tailSize - boxHeight;
+    ctx.fillStyle = bgColor;
+    ctx.beginPath();
+    ctx.roundRect(bubbleX, bubbleY, boxWidth, boxHeight, borderRadius);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(bubbleX + 10 * pixelRatio, bubbleY + boxHeight);
+    ctx.lineTo(x2, y2);
+    ctx.lineTo(bubbleX + 20 * pixelRatio, bubbleY + boxHeight);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = textColor;
+    ctx.font = `${fontSize}px sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], bubbleX + padding, bubbleY + padding + i * lineHeight);
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+  wrapText(ctx, text, maxWidth) {
+    const words = text.split(" ");
+    const lines = [];
+    let currentLine = "";
+    for (const word of words) {
+      const testLine = currentLine ? `${currentLine} ${word}` : word;
+      const metrics = ctx.measureText(testLine);
+      if (metrics.width > maxWidth && currentLine) {
+        lines.push(currentLine);
+        currentLine = word;
+      } else {
+        currentLine = testLine;
+      }
+    }
+    if (currentLine) {
+      lines.push(currentLine);
+    }
+    return lines.length > 0 ? lines : [""];
+  }
+}
+const _Comment = class _Comment extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, backgroundColor, textColor, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "comment");
+    __publicField(this, "_commentOptions");
+    this._commentOptions = {
+      ...this._options,
+      text: text ?? "Comment",
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "#2962FF",
+      textColor: textColor ?? "#FFFFFF"
+    };
+  }
+  get commentOptions() {
+    return this._commentOptions;
+  }
+  setCommentOptions(options) {
+    this._commentOptions = { ...this._commentOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._commentOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._commentOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _Comment.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new CommentPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const width = 130;
+    const height = 50;
+    return point.x >= p2.x && point.x <= p2.x + width && point.y >= p2.y - height - 10 && point.y <= p2.y;
+  }
+  clone(newId) {
+    return new _Comment(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._commentOptions }
+    );
+  }
+  static create(id, position, text, style, options) {
+    return new _Comment(id, [position], style, { ...options, text });
+  }
+};
+__publicField(_Comment, "REQUIRED_ANCHORS", 1);
+__publicField(_Comment, "HIT_THRESHOLD", 15);
+let Comment = _Comment;
+class SignpostPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new SignpostPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class SignpostPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.signpostOptions;
+    const text = options.text ?? "";
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const bgColor = options.backgroundColor ?? "#FF9800";
+    const textColor = options.textColor ?? "#000000";
+    const isRight = options.direction !== "left";
+    const arrowSize = 10 * pixelRatio;
+    const padding = 8 * pixelRatio;
+    const height = 24 * pixelRatio;
+    const poleHeight = 30 * pixelRatio;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    const textWidth = ctx.measureText(text).width;
+    const bodyWidth = textWidth + padding * 2;
+    ctx.strokeStyle = bgColor;
+    ctx.lineWidth = 2 * pixelRatio;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2, y2 - poleHeight - height);
+    ctx.stroke();
+    const signY = y2 - poleHeight - height;
+    ctx.fillStyle = bgColor;
+    ctx.beginPath();
+    if (isRight) {
+      ctx.moveTo(x2, signY);
+      ctx.lineTo(x2 + bodyWidth, signY);
+      ctx.lineTo(x2 + bodyWidth + arrowSize, signY + height / 2);
+      ctx.lineTo(x2 + bodyWidth, signY + height);
+      ctx.lineTo(x2, signY + height);
+    } else {
+      ctx.moveTo(x2, signY);
+      ctx.lineTo(x2 - bodyWidth, signY);
+      ctx.lineTo(x2 - bodyWidth - arrowSize, signY + height / 2);
+      ctx.lineTo(x2 - bodyWidth, signY + height);
+      ctx.lineTo(x2, signY + height);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = textColor;
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.textBaseline = "middle";
+    if (isRight) {
+      ctx.textAlign = "left";
+      ctx.fillText(text, x2 + padding, signY + height / 2);
+    } else {
+      ctx.textAlign = "right";
+      ctx.fillText(text, x2 - padding, signY + height / 2);
+    }
+    ctx.fillStyle = bgColor;
+    ctx.beginPath();
+    ctx.arc(x2, y2, 3 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Signpost = class _Signpost extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { text, fontSize, backgroundColor, textColor, direction, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "signpost");
+    __publicField(this, "_signpostOptions");
+    this._signpostOptions = {
+      ...this._options,
+      text: text ?? "Signpost",
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "#FF9800",
+      textColor: textColor ?? "#000000",
+      direction: direction ?? "right"
+    };
+  }
+  get signpostOptions() {
+    return this._signpostOptions;
+  }
+  setSignpostOptions(options) {
+    this._signpostOptions = { ...this._signpostOptions, ...options };
+    this.requestUpdate();
+  }
+  setText(text) {
+    this._signpostOptions.text = text;
+    this.requestUpdate();
+  }
+  getText() {
+    return this._signpostOptions.text ?? "";
+  }
+  isValid() {
+    return this._anchors.length >= _Signpost.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new SignpostPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const size2 = 100;
+    const height = 28;
+    const isRight = this._signpostOptions.direction !== "left";
+    if (isRight) {
+      return point.x >= p2.x && point.x <= p2.x + size2 && point.y >= p2.y - height && point.y <= p2.y;
+    } else {
+      return point.x >= p2.x - size2 && point.x <= p2.x && point.y >= p2.y - height && point.y <= p2.y;
+    }
+  }
+  clone(newId) {
+    return new _Signpost(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._signpostOptions }
+    );
+  }
+  static create(id, position, text, style, options) {
+    return new _Signpost(id, [position], style, { ...options, text });
+  }
+};
+__publicField(_Signpost, "REQUIRED_ANCHORS", 1);
+__publicField(_Signpost, "HIT_THRESHOLD", 15);
+let Signpost = _Signpost;
+class TablePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TablePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "top";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TablePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchor = this._drawing.anchors[0];
+    const p2 = this._drawing.anchorToPixel(anchor, viewport);
+    if (!p2) return;
+    const options = this._drawing.tableOptions;
+    const rows = options.rows ?? [];
+    if (rows.length === 0) return;
+    const fontSize = (options.fontSize ?? 11) * pixelRatio;
+    const bgColor = options.backgroundColor ?? "#1e222d";
+    const headerColor = options.headerColor ?? "#2a2e39";
+    const textColor = options.textColor ?? "#d1d4dc";
+    const borderColor = options.borderColor ?? "#363a45";
+    const cellPadding = (options.cellPadding ?? 6) * pixelRatio;
+    const hasHeader = options.headerRow ?? true;
+    const x2 = p2.x * pixelRatio;
+    const y2 = p2.y * pixelRatio;
+    ctx.save();
+    ctx.font = `${fontSize}px sans-serif`;
+    const cols = rows[0].length;
+    const colWidths = new Array(cols).fill(0);
+    for (const row of rows) {
+      for (let c2 = 0; c2 < row.length && c2 < cols; c2++) {
+        const w2 = ctx.measureText(row[c2]).width + cellPadding * 2;
+        colWidths[c2] = Math.max(colWidths[c2], w2);
+      }
+    }
+    for (let c2 = 0; c2 < cols; c2++) {
+      colWidths[c2] = Math.max(colWidths[c2], 50 * pixelRatio);
+    }
+    const rowHeight = fontSize + cellPadding * 2;
+    const tableWidth = colWidths.reduce((s, w2) => s + w2, 0);
+    const tableHeight = rows.length * rowHeight;
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(x2, y2, tableWidth, tableHeight);
+    for (let r2 = 0; r2 < rows.length; r2++) {
+      const rowY = y2 + r2 * rowHeight;
+      if (r2 === 0 && hasHeader) {
+        ctx.fillStyle = headerColor;
+        ctx.fillRect(x2, rowY, tableWidth, rowHeight);
+      }
+      let cellX = x2;
+      for (let c2 = 0; c2 < cols; c2++) {
+        const cellText = r2 < rows.length && c2 < rows[r2].length ? rows[r2][c2] : "";
+        ctx.fillStyle = textColor;
+        ctx.font = r2 === 0 && hasHeader ? `bold ${fontSize}px sans-serif` : `${fontSize}px sans-serif`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(cellText, cellX + cellPadding, rowY + rowHeight / 2);
+        if (c2 > 0) {
+          ctx.strokeStyle = borderColor;
+          ctx.lineWidth = 1 * pixelRatio;
+          ctx.beginPath();
+          ctx.moveTo(cellX, rowY);
+          ctx.lineTo(cellX, rowY + rowHeight);
+          ctx.stroke();
+        }
+        cellX += colWidths[c2];
+      }
+      if (r2 > 0) {
+        ctx.strokeStyle = borderColor;
+        ctx.lineWidth = 1 * pixelRatio;
+        ctx.beginPath();
+        ctx.moveTo(x2, rowY);
+        ctx.lineTo(x2 + tableWidth, rowY);
+        ctx.stroke();
+      }
+    }
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.strokeRect(x2, y2, tableWidth, tableHeight);
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const DEFAULT_TABLE_DATA = [
+  ["Label", "Value"],
+  ["Price", "0.00"],
+  ["Change", "0.00%"]
+];
+const _Table = class _Table extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { rows, headerRow, fontSize, backgroundColor, headerColor, textColor, borderColor, cellPadding, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "table");
+    __publicField(this, "_tableOptions");
+    this._tableOptions = {
+      ...this._options,
+      rows: rows ?? DEFAULT_TABLE_DATA.map((r2) => [...r2]),
+      headerRow: headerRow ?? true,
+      fontSize: fontSize ?? 11,
+      backgroundColor: backgroundColor ?? "#1e222d",
+      headerColor: headerColor ?? "#2a2e39",
+      textColor: textColor ?? "#d1d4dc",
+      borderColor: borderColor ?? "#363a45",
+      cellPadding: cellPadding ?? 6
+    };
+  }
+  get tableOptions() {
+    return this._tableOptions;
+  }
+  setTableOptions(options) {
+    this._tableOptions = { ...this._tableOptions, ...options };
+    this.requestUpdate();
+  }
+  setRows(rows) {
+    this._tableOptions.rows = rows;
+    this.requestUpdate();
+  }
+  getRows() {
+    return this._tableOptions.rows ?? [];
+  }
+  isValid() {
+    return this._anchors.length >= _Table.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new TablePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return [];
+    return [{
+      type: "polygon",
+      points: [p2],
+      closed: false
+    }];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p2 = this.anchorToPixel(this._anchors[0], viewport);
+    if (!p2) return false;
+    const rows = this._tableOptions.rows ?? [];
+    const cols = rows.length > 0 ? rows[0].length : 0;
+    const cellPadding = this._tableOptions.cellPadding ?? 6;
+    const fontSize = this._tableOptions.fontSize ?? 11;
+    const rowHeight = fontSize + cellPadding * 2;
+    const colWidth = 80;
+    const tableWidth = cols * colWidth;
+    const tableHeight = rows.length * rowHeight;
+    return point.x >= p2.x && point.x <= p2.x + tableWidth && point.y >= p2.y && point.y <= p2.y + tableHeight;
+  }
+  clone(newId) {
+    return new _Table(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      {
+        ...this._tableOptions,
+        rows: (this._tableOptions.rows ?? []).map((r2) => [...r2])
+      }
+    );
+  }
+  static create(id, position, rows, style, options) {
+    return new _Table(id, [position], style, { ...options, rows });
+  }
+};
+__publicField(_Table, "REQUIRED_ANCHORS", 1);
+__publicField(_Table, "HIT_THRESHOLD", 5);
+let Table = _Table;
+class ForecastPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ForecastPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ForecastPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const p0 = this._drawing.anchorToPixel(anchors[0], viewport);
+    const p1 = this._drawing.anchorToPixel(anchors[1], viewport);
+    if (!p0 || !p1) return;
+    const options = this._drawing.forecastOptions;
+    const info = this._drawing.getForecastInfo();
+    const color = info.isUp ? "#26a69a" : "#ef5350";
+    const lineColor = this._drawing.style.lineColor || color;
+    const pH = { x: p1.x, y: p0.y };
+    if (options.filled) {
+      const left = Math.min(p0.x, p1.x);
+      const top = Math.min(p0.y, p1.y);
+      const width = Math.abs(p1.x - p0.x);
+      const height = Math.abs(p1.y - p0.y);
+      ctx.fillStyle = color + "15";
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, p0, p1, pixelRatio);
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.globalAlpha = 0.5;
+    drawDashedLine(ctx, p0, pH, [5, 3], pixelRatio);
+    drawDashedLine(ctx, pH, p1, [5, 3], pixelRatio);
+    ctx.globalAlpha = 1;
+    const fontSize = 11;
+    ctx.font = `bold ${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = lineColor;
+    ctx.beginPath();
+    ctx.arc(p0.x * pixelRatio, p0.y * pixelRatio, 5 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(p1.x * pixelRatio, p1.y * pixelRatio, 5 * pixelRatio, 0, Math.PI * 2);
+    ctx.fill();
+    if (options.showLabels) {
+      const lines = [];
+      if (options.showPrices) {
+        lines.push(`Target: $${formatPrice(info.targetPrice)}`);
+      }
+      if (options.showPercentage) {
+        const sign = info.percentChange >= 0 ? "+" : "";
+        lines.push(`${sign}${info.percentChange.toFixed(2)}%`);
+      }
+      if (lines.length > 0) {
+        const panelX = p1.x + 10;
+        const panelY = p1.y;
+        const padding = 6;
+        const lineHeight = fontSize + 3;
+        ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+        let maxWidth = 0;
+        for (const line of lines) {
+          const textWidth = ctx.measureText(line).width / pixelRatio;
+          maxWidth = Math.max(maxWidth, textWidth);
+        }
+        const boxWidth = maxWidth + padding * 2;
+        const boxHeight = lines.length * lineHeight + padding * 2;
+        ctx.fillStyle = "#1e222d";
+        ctx.fillRect(
+          panelX * pixelRatio,
+          (panelY - boxHeight / 2) * pixelRatio,
+          boxWidth * pixelRatio,
+          boxHeight * pixelRatio
+        );
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1 * pixelRatio;
+        ctx.strokeRect(
+          panelX * pixelRatio,
+          (panelY - boxHeight / 2) * pixelRatio,
+          boxWidth * pixelRatio,
+          boxHeight * pixelRatio
+        );
+        ctx.fillStyle = color;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        for (let i = 0; i < lines.length; i++) {
+          const textY = panelY - boxHeight / 2 + padding + i * lineHeight;
+          ctx.fillText(lines[i], (panelX + padding) * pixelRatio, textY * pixelRatio);
+        }
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Forecast = class _Forecast extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showPrices, showPercentage, showLabels, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "forecast");
+    __publicField(this, "_forecastOptions");
+    this._forecastOptions = {
+      ...this._options,
+      showPrices: showPrices ?? true,
+      showPercentage: showPercentage ?? true,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true
+    };
+  }
+  get forecastOptions() {
+    return this._forecastOptions;
+  }
+  setForecastOptions(options) {
+    this._forecastOptions = { ...this._forecastOptions, ...options };
+    this.requestUpdate();
+  }
+  getForecastInfo() {
+    if (!this.isValid()) {
+      return { startPrice: 0, targetPrice: 0, priceChange: 0, percentChange: 0, isUp: true };
+    }
+    const startPrice = this._anchors[0].price;
+    const targetPrice = this._anchors[1].price;
+    const priceChange = targetPrice - startPrice;
+    const percentChange = startPrice !== 0 ? priceChange / startPrice * 100 : 0;
+    const isUp = priceChange >= 0;
+    return { startPrice, targetPrice, priceChange, percentChange, isUp };
+  }
+  isValid() {
+    return this._anchors.length >= _Forecast.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ForecastPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p0 || !p1) return [];
+    const geometries = [];
+    geometries.push({
+      type: "line",
+      start: p0,
+      end: p1
+    });
+    geometries.push({
+      type: "line",
+      start: p0,
+      end: { x: p1.x, y: p0.y }
+    });
+    geometries.push({
+      type: "line",
+      start: { x: p1.x, y: p0.y },
+      end: p1
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p0 || !p1) return false;
+    if (distanceToLineSegment(point, p0, p1) <= _Forecast.HIT_THRESHOLD) return true;
+    const pH = { x: p1.x, y: p0.y };
+    if (distanceToLineSegment(point, p0, pH) <= _Forecast.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pH, p1) <= _Forecast.HIT_THRESHOLD) return true;
+    if (this._forecastOptions.filled) {
+      const left = Math.min(p0.x, p1.x);
+      const right = Math.max(p0.x, p1.x);
+      const top = Math.min(p0.y, p1.y);
+      const bottom = Math.max(p0.y, p1.y);
+      if (point.x >= left && point.x <= right && point.y >= top && point.y <= bottom) return true;
+    }
+    return false;
+  }
+  clone(newId) {
+    return new _Forecast(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._forecastOptions }
+    );
+  }
+  static create(id, startAnchor, targetAnchor, style, options) {
+    return new _Forecast(id, [startAnchor, targetAnchor], style, options);
+  }
+};
+__publicField(_Forecast, "REQUIRED_ANCHORS", 2);
+__publicField(_Forecast, "HIT_THRESHOLD", 5);
+let Forecast = _Forecast;
+class BarsPatternPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new BarsPatternPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class BarsPatternPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const pA = this._drawing.anchorToPixel(anchors[0], viewport);
+    const pB = this._drawing.anchorToPixel(anchors[1], viewport);
+    const pC = this._drawing.anchorToPixel(anchors[2], viewport);
+    if (!pA || !pB || !pC) return;
+    const options = this._drawing.barsPatternOptions;
+    const lineColor = this._drawing.style.lineColor || "#FF9800";
+    const patternColor = options.patternColor ?? "#FF9800";
+    const dx = pB.x - pA.x;
+    const dy = pB.y - pA.y;
+    const pD = { x: pC.x + dx, y: pC.y + dy };
+    if (options.filled) {
+      const srcLeft = Math.min(pA.x, pB.x);
+      const srcTop = Math.min(pA.y, pB.y);
+      const srcW = Math.abs(pB.x - pA.x);
+      const srcH = Math.abs(pB.y - pA.y);
+      ctx.fillStyle = lineColor + "15";
+      ctx.fillRect(srcLeft * pixelRatio, srcTop * pixelRatio, srcW * pixelRatio, srcH * pixelRatio);
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.strokeRect(srcLeft * pixelRatio, srcTop * pixelRatio, srcW * pixelRatio, srcH * pixelRatio);
+    }
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, pA, pB, pixelRatio);
+    if (options.filled) {
+      const projLeft = Math.min(pC.x, pD.x);
+      const projTop = Math.min(pC.y, pD.y);
+      const projW = Math.abs(pD.x - pC.x);
+      const projH = Math.abs(pD.y - pC.y);
+      ctx.fillStyle = patternColor + "20";
+      ctx.fillRect(projLeft * pixelRatio, projTop * pixelRatio, projW * pixelRatio, projH * pixelRatio);
+      ctx.strokeStyle = patternColor;
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.setLineDash([4 * pixelRatio, 3 * pixelRatio]);
+      ctx.strokeRect(projLeft * pixelRatio, projTop * pixelRatio, projW * pixelRatio, projH * pixelRatio);
+      ctx.setLineDash([]);
+    }
+    ctx.strokeStyle = patternColor;
+    ctx.lineWidth = 2 * pixelRatio;
+    drawLine(ctx, pC, pD, pixelRatio);
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1 * pixelRatio;
+    ctx.globalAlpha = 0.5;
+    drawDashedLine(ctx, pB, pC, [5, 3], pixelRatio);
+    ctx.globalAlpha = 1;
+    const fontSize = 11;
+    ctx.font = `bold ${fontSize * pixelRatio}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const points = [
+      { point: pA, label: "A", color: lineColor },
+      { point: pB, label: "B", color: lineColor },
+      { point: pC, label: "C", color: patternColor },
+      { point: pD, label: "D", color: patternColor }
+    ];
+    for (const { point, label, color } of points) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(point.x * pixelRatio, point.y * pixelRatio, 6 * pixelRatio, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(label, point.x * pixelRatio, point.y * pixelRatio);
+    }
+    if (options.showLabels) {
+      ctx.font = `${fontSize * pixelRatio}px sans-serif`;
+      ctx.fillStyle = lineColor;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("Source", (pA.x + pB.x) / 2 * pixelRatio, (Math.min(pA.y, pB.y) - 8) * pixelRatio);
+      ctx.fillStyle = patternColor;
+      ctx.fillText("Pattern", (pC.x + pD.x) / 2 * pixelRatio, (Math.min(pC.y, pD.y) - 8) * pixelRatio);
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _BarsPattern = class _BarsPattern extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showLabels, filled, patternColor, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "bars-pattern");
+    __publicField(this, "_barsPatternOptions");
+    this._barsPatternOptions = {
+      ...this._options,
+      showLabels: showLabels ?? true,
+      filled: filled ?? true,
+      patternColor: patternColor ?? "#FF9800"
+    };
+  }
+  get barsPatternOptions() {
+    return this._barsPatternOptions;
+  }
+  setBarsPatternOptions(options) {
+    this._barsPatternOptions = { ...this._barsPatternOptions, ...options };
+    this.requestUpdate();
+  }
+  /**
+   * Get pattern info.
+   * A = pattern start, B = pattern end, C = projection start.
+   * The pattern from A-B is projected starting at C.
+   */
+  getPatternInfo() {
+    if (!this.isValid()) {
+      return { priceRange: 0, timeSpan: 0, projectedEndPrice: 0 };
+    }
+    const priceA = this._anchors[0].price;
+    const priceB = this._anchors[1].price;
+    const priceC = this._anchors[2].price;
+    const priceRange = Math.abs(priceB - priceA);
+    const projectedEndPrice = priceC + (priceB - priceA);
+    return { priceRange, timeSpan: 0, projectedEndPrice };
+  }
+  isValid() {
+    return this._anchors.length >= _BarsPattern.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new BarsPatternPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const pA = this.anchorToPixel(this._anchors[0], viewport);
+    const pB = this.anchorToPixel(this._anchors[1], viewport);
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pA || !pB || !pC) return [];
+    const geometries = [];
+    const srcLeft = Math.min(pA.x, pB.x);
+    const srcTop = Math.min(pA.y, pB.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: srcLeft, y: srcTop },
+      width: Math.abs(pB.x - pA.x),
+      height: Math.abs(pB.y - pA.y)
+    });
+    geometries.push({
+      type: "line",
+      start: pA,
+      end: pB
+    });
+    const dx = pB.x - pA.x;
+    const dy = pB.y - pA.y;
+    const pD = { x: pC.x + dx, y: pC.y + dy };
+    const projLeft = Math.min(pC.x, pD.x);
+    const projTop = Math.min(pC.y, pD.y);
+    geometries.push({
+      type: "rectangle",
+      topLeft: { x: projLeft, y: projTop },
+      width: Math.abs(pD.x - pC.x),
+      height: Math.abs(pD.y - pC.y)
+    });
+    geometries.push({
+      type: "line",
+      start: pC,
+      end: pD
+    });
+    geometries.push({
+      type: "line",
+      start: pB,
+      end: pC
+    });
+    return geometries;
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const pA = this.anchorToPixel(this._anchors[0], viewport);
+    const pB = this.anchorToPixel(this._anchors[1], viewport);
+    const pC = this.anchorToPixel(this._anchors[2], viewport);
+    if (!pA || !pB || !pC) return false;
+    const dx = pB.x - pA.x;
+    const dy = pB.y - pA.y;
+    const pD = { x: pC.x + dx, y: pC.y + dy };
+    if (distanceToLineSegment(point, pA, pB) <= _BarsPattern.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pC, pD) <= _BarsPattern.HIT_THRESHOLD) return true;
+    if (distanceToLineSegment(point, pB, pC) <= _BarsPattern.HIT_THRESHOLD) return true;
+    const srcLeft = Math.min(pA.x, pB.x);
+    const srcRight = Math.max(pA.x, pB.x);
+    const srcTop = Math.min(pA.y, pB.y);
+    const srcBottom = Math.max(pA.y, pB.y);
+    if (point.x >= srcLeft && point.x <= srcRight && point.y >= srcTop && point.y <= srcBottom) return true;
+    const projLeft = Math.min(pC.x, pD.x);
+    const projRight = Math.max(pC.x, pD.x);
+    const projTop = Math.min(pC.y, pD.y);
+    const projBottom = Math.max(pC.y, pD.y);
+    if (point.x >= projLeft && point.x <= projRight && point.y >= projTop && point.y <= projBottom) return true;
+    return false;
+  }
+  clone(newId) {
+    return new _BarsPattern(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._barsPatternOptions }
+    );
+  }
+  static create(id, pointA, pointB, pointC, style, options) {
+    return new _BarsPattern(id, [pointA, pointB, pointC], style, options);
+  }
+};
+__publicField(_BarsPattern, "REQUIRED_ANCHORS", 3);
+__publicField(_BarsPattern, "HIT_THRESHOLD", 5);
+let BarsPattern = _BarsPattern;
+class EllipsePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new EllipsePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class EllipsePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const params = this._drawing.getEllipseParams(viewport);
+    if (!params) return;
+    const { center, radiusX, radiusY } = params;
+    const options = this._drawing.ellipseOptions;
+    const style = this._drawing.style;
+    ctx.save();
+    if (options.filled && style.fillColor) {
+      ctx.fillStyle = style.fillColor;
+      ctx.globalAlpha = style.fillOpacity ?? 0.1;
+      ctx.beginPath();
+      ctx.ellipse(
+        center.x * pixelRatio,
+        center.y * pixelRatio,
+        radiusX * pixelRatio,
+        radiusY * pixelRatio,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = style.lineWidth * pixelRatio;
+    if (style.lineDash && style.lineDash.length > 0) {
+      ctx.setLineDash(style.lineDash.map((d2) => d2 * pixelRatio));
+    }
+    ctx.beginPath();
+    ctx.ellipse(
+      center.x * pixelRatio,
+      center.y * pixelRatio,
+      radiusX * pixelRatio,
+      radiusY * pixelRatio,
+      0,
+      0,
+      Math.PI * 2
+    );
+    ctx.stroke();
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Ellipse = class _Ellipse extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "ellipse");
+    __publicField(this, "_ellipseOptions");
+    this._ellipseOptions = {
+      ...this._options,
+      filled: filled ?? true
+    };
+  }
+  get ellipseOptions() {
+    return this._ellipseOptions;
+  }
+  setEllipseOptions(options) {
+    this._ellipseOptions = { ...this._ellipseOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Ellipse.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new EllipsePaneView(this)];
+  }
+  /**
+   * Get ellipse parameters
+   */
+  getEllipseParams(viewport) {
+    if (!this.isValid()) return null;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    if (!p1 || !p2) return null;
+    const center = {
+      x: (p1.x + p2.x) / 2,
+      y: (p1.y + p2.y) / 2
+    };
+    const radiusX = Math.abs(p2.x - p1.x) / 2;
+    const radiusY = Math.abs(p2.y - p1.y) / 2;
+    return { center, radiusX, radiusY };
+  }
+  computeGeometry(viewport) {
+    const params = this.getEllipseParams(viewport);
+    if (!params) return [];
+    return [{
+      type: "arc",
+      center: params.center,
+      radius: Math.max(params.radiusX, params.radiusY),
+      startAngle: 0,
+      endAngle: Math.PI * 2
+    }];
+  }
+  testHit(point, viewport) {
+    const params = this.getEllipseParams(viewport);
+    if (!params) return false;
+    const { center, radiusX, radiusY } = params;
+    if (radiusX === 0 || radiusY === 0) return false;
+    const dx = point.x - center.x;
+    const dy = point.y - center.y;
+    const normalizedDist = dx * dx / (radiusX * radiusX) + dy * dy / (radiusY * radiusY);
+    if (this._ellipseOptions.filled) {
+      return normalizedDist <= 1;
+    }
+    const innerThreshold = (radiusX - _Ellipse.HIT_THRESHOLD) / radiusX;
+    const outerThreshold = (radiusX + _Ellipse.HIT_THRESHOLD) / radiusX;
+    return normalizedDist >= innerThreshold * innerThreshold && normalizedDist <= outerThreshold * outerThreshold;
+  }
+  clone(newId) {
+    return new _Ellipse(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._ellipseOptions }
+    );
+  }
+  static create(id, corner1, corner2, style, options) {
+    return new _Ellipse(id, [corner1, corner2], style, options);
+  }
+};
+__publicField(_Ellipse, "REQUIRED_ANCHORS", 2);
+__publicField(_Ellipse, "HIT_THRESHOLD", 5);
+let Ellipse = _Ellipse;
+class ArcPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new ArcPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class ArcPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const params = this._drawing.getArcParams(viewport);
+    if (!params) return;
+    const { center, radius, startAngle, endAngle } = params;
+    const options = this._drawing.arcOptions;
+    const style = this._drawing.style;
+    ctx.save();
+    if (options.filled && style.fillColor) {
+      ctx.fillStyle = style.fillColor;
+      ctx.globalAlpha = style.fillOpacity ?? 0.1;
+      ctx.beginPath();
+      ctx.moveTo(center.x * pixelRatio, center.y * pixelRatio);
+      ctx.arc(
+        center.x * pixelRatio,
+        center.y * pixelRatio,
+        radius * pixelRatio,
+        startAngle,
+        endAngle
+      );
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = style.lineWidth * pixelRatio;
+    if (style.lineDash && style.lineDash.length > 0) {
+      ctx.setLineDash(style.lineDash.map((d2) => d2 * pixelRatio));
+    }
+    ctx.beginPath();
+    ctx.arc(
+      center.x * pixelRatio,
+      center.y * pixelRatio,
+      radius * pixelRatio,
+      startAngle,
+      endAngle
+    );
+    ctx.stroke();
+    if (options.filled) {
+      ctx.beginPath();
+      ctx.moveTo(center.x * pixelRatio, center.y * pixelRatio);
+      ctx.lineTo(
+        (center.x + radius * Math.cos(startAngle)) * pixelRatio,
+        (center.y + radius * Math.sin(startAngle)) * pixelRatio
+      );
+      ctx.moveTo(center.x * pixelRatio, center.y * pixelRatio);
+      ctx.lineTo(
+        (center.x + radius * Math.cos(endAngle)) * pixelRatio,
+        (center.y + radius * Math.sin(endAngle)) * pixelRatio
+      );
+      ctx.stroke();
+    }
+    ctx.restore();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Arc = class _Arc extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "arc");
+    __publicField(this, "_arcOptions");
+    this._arcOptions = {
+      ...this._options,
+      filled: filled ?? false
+    };
+  }
+  get arcOptions() {
+    return this._arcOptions;
+  }
+  setArcOptions(options) {
+    this._arcOptions = { ...this._arcOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Arc.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new ArcPaneView(this)];
+  }
+  /**
+   * Get arc parameters from the three anchor points
+   */
+  getArcParams(viewport) {
+    if (!this.isValid()) return null;
+    const center = this.anchorToPixel(this._anchors[0], viewport);
+    const startPoint = this.anchorToPixel(this._anchors[1], viewport);
+    const endPoint = this.anchorToPixel(this._anchors[2], viewport);
+    if (!center || !startPoint || !endPoint) return null;
+    const dx = startPoint.x - center.x;
+    const dy = startPoint.y - center.y;
+    const radius = Math.sqrt(dx * dx + dy * dy);
+    if (radius === 0) return null;
+    const startAngle = Math.atan2(startPoint.y - center.y, startPoint.x - center.x);
+    const endAngle = Math.atan2(endPoint.y - center.y, endPoint.x - center.x);
+    return { center, radius, startAngle, endAngle };
+  }
+  computeGeometry(viewport) {
+    const params = this.getArcParams(viewport);
+    if (!params) return [];
+    return [{
+      type: "arc",
+      center: params.center,
+      radius: params.radius,
+      startAngle: params.startAngle,
+      endAngle: params.endAngle
+    }];
+  }
+  testHit(point, viewport) {
+    const params = this.getArcParams(viewport);
+    if (!params) return false;
+    const { center, radius, startAngle, endAngle } = params;
+    const dx = point.x - center.x;
+    const dy = point.y - center.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const innerRadius = radius - _Arc.HIT_THRESHOLD;
+    const outerRadius = radius + _Arc.HIT_THRESHOLD;
+    if (this._arcOptions.filled) {
+      if (dist > radius + _Arc.HIT_THRESHOLD) return false;
+    } else {
+      if (dist < innerRadius || dist > outerRadius) return false;
+    }
+    let angle = Math.atan2(dy, dx);
+    let normStart = startAngle;
+    let normEnd = endAngle;
+    let normAngle = angle;
+    while (normStart < 0) normStart += Math.PI * 2;
+    while (normEnd < 0) normEnd += Math.PI * 2;
+    while (normAngle < 0) normAngle += Math.PI * 2;
+    if (normStart <= normEnd) {
+      return normAngle >= normStart && normAngle <= normEnd;
+    } else {
+      return normAngle >= normStart || normAngle <= normEnd;
+    }
+  }
+  clone(newId) {
+    return new _Arc(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._arcOptions }
+    );
+  }
+  static create(id, center, startPoint, endPoint, style, options) {
+    return new _Arc(id, [center, startPoint, endPoint], style, options);
+  }
+};
+__publicField(_Arc, "REQUIRED_ANCHORS", 3);
+__publicField(_Arc, "HIT_THRESHOLD", 5);
+let Arc = _Arc;
+class RotatedRectanglePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new RotatedRectanglePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class RotatedRectanglePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const corners = this._drawing.getCorners(viewport);
+    if (!corners || corners.length < 4) return;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (this._drawing.rotatedRectangleOptions.filled && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(corners[0].x * pixelRatio, corners[0].y * pixelRatio);
+      for (let i = 1; i < corners.length; i++) {
+        ctx.lineTo(corners[i].x * pixelRatio, corners[i].y * pixelRatio);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.moveTo(corners[0].x * pixelRatio, corners[0].y * pixelRatio);
+    for (let i = 1; i < corners.length; i++) {
+      ctx.lineTo(corners[i].x * pixelRatio, corners[i].y * pixelRatio);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _RotatedRectangle = class _RotatedRectangle extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { filled, showDimensions, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "rotated-rectangle");
+    __publicField(this, "_rotatedRectangleOptions");
+    this._rotatedRectangleOptions = {
+      ...this._options,
+      filled: filled ?? true,
+      showDimensions: showDimensions ?? false
+    };
+  }
+  get rotatedRectangleOptions() {
+    return this._rotatedRectangleOptions;
+  }
+  setRotatedRectangleOptions(options) {
+    this._rotatedRectangleOptions = { ...this._rotatedRectangleOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _RotatedRectangle.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new RotatedRectanglePaneView(this)];
+  }
+  /**
+   * Get the four corners of the rotated rectangle
+   */
+  getCorners(viewport) {
+    if (!this.isValid()) return null;
+    const p1 = this.anchorToPixel(this._anchors[0], viewport);
+    const p2 = this.anchorToPixel(this._anchors[1], viewport);
+    const p3 = this.anchorToPixel(this._anchors[2], viewport);
+    if (!p1 || !p2 || !p3) return null;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const edgeLength = Math.sqrt(dx * dx + dy * dy);
+    if (edgeLength === 0) return null;
+    const perpX = -dy / edgeLength;
+    const perpY = dx / edgeLength;
+    const v3x = p3.x - p1.x;
+    const v3y = p3.y - p1.y;
+    const height = v3x * perpX + v3y * perpY;
+    const corners = [
+      p1,
+      p2,
+      { x: p2.x + perpX * height, y: p2.y + perpY * height },
+      { x: p1.x + perpX * height, y: p1.y + perpY * height }
+    ];
+    return corners;
+  }
+  computeGeometry(viewport) {
+    const corners = this.getCorners(viewport);
+    if (!corners) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points: corners,
+      closed: true
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    const corners = this.getCorners(viewport);
+    if (!corners) return false;
+    if (this._rotatedRectangleOptions.filled) {
+      return this.pointInPolygon(point, corners);
+    }
+    for (let i = 0; i < corners.length; i++) {
+      const next = (i + 1) % corners.length;
+      const dist = distanceToLineSegment(point, corners[i], corners[next]);
+      if (dist <= _RotatedRectangle.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  pointInPolygon(point, polygon) {
+    let inside = false;
+    for (let i = 0, j2 = polygon.length - 1; i < polygon.length; j2 = i++) {
+      const xi2 = polygon[i].x, yi2 = polygon[i].y;
+      const xj = polygon[j2].x, yj = polygon[j2].y;
+      if (yi2 > point.y !== yj > point.y && point.x < (xj - xi2) * (point.y - yi2) / (yj - yi2) + xi2) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+  clone(newId) {
+    return new _RotatedRectangle(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._rotatedRectangleOptions }
+    );
+  }
+  static create(id, p1, p2, p3, style, options) {
+    return new _RotatedRectangle(id, [p1, p2, p3], style, options);
+  }
+};
+__publicField(_RotatedRectangle, "REQUIRED_ANCHORS", 3);
+__publicField(_RotatedRectangle, "HIT_THRESHOLD", 5);
+let RotatedRectangle = _RotatedRectangle;
+class PathPaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PathPaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PathPaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const points = [];
+    for (const anchor of anchors) {
+      const p2 = this._drawing.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return;
+    const options = this._drawing.pathOptions;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.filled && options.closed && this._drawing.style.fillColor) {
+      ctx.fillStyle = this._drawing.style.fillColor;
+      ctx.beginPath();
+      ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+      for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x * pixelRatio, points[i].y * pixelRatio);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(points[i].x * pixelRatio, points[i].y * pixelRatio);
+    }
+    if (options.closed) {
+      ctx.closePath();
+    }
+    ctx.stroke();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = points.map((p2, i) => ({
+        index: i,
+        x: p2.x,
+        y: p2.y,
+        radius: 6
+      }));
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Path = class _Path extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { closed, filled, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "path");
+    __publicField(this, "_pathOptions");
+    this._pathOptions = {
+      ...this._options,
+      closed: closed ?? false,
+      filled: filled ?? false
+    };
+  }
+  get pathOptions() {
+    return this._pathOptions;
+  }
+  setPathOptions(options) {
+    this._pathOptions = { ...this._pathOptions, ...options };
+    this.requestUpdate();
+  }
+  /**
+   * Add a point to the path
+   */
+  addPoint(anchor) {
+    this._anchors.push(anchor);
+    this.requestUpdate();
+  }
+  /**
+   * Close or open the path
+   */
+  setClosed(closed) {
+    this._pathOptions.closed = closed;
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Path.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PathPaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points,
+      closed: this._pathOptions.closed ?? false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return false;
+    if (this._pathOptions.filled && this._pathOptions.closed) {
+      if (this.pointInPolygon(point, points)) {
+        return true;
+      }
+    }
+    const segmentCount = this._pathOptions.closed ? points.length : points.length - 1;
+    for (let i = 0; i < segmentCount; i++) {
+      const next = (i + 1) % points.length;
+      const dist = distanceToLineSegment(point, points[i], points[next]);
+      if (dist <= _Path.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  pointInPolygon(point, polygon) {
+    let inside = false;
+    for (let i = 0, j2 = polygon.length - 1; i < polygon.length; j2 = i++) {
+      const xi2 = polygon[i].x, yi2 = polygon[i].y;
+      const xj = polygon[j2].x, yj = polygon[j2].y;
+      if (yi2 > point.y !== yj > point.y && point.x < (xj - xi2) * (point.y - yi2) / (yj - yi2) + xi2) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+  clone(newId) {
+    return new _Path(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._pathOptions }
+    );
+  }
+  static create(id, points, style, options) {
+    return new _Path(id, points, style, options);
+  }
+};
+__publicField(_Path, "REQUIRED_ANCHORS", 2);
+__publicField(_Path, "HIT_THRESHOLD", 5);
+let Path = _Path;
+class PolylinePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new PolylinePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class PolylinePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const anchors = this._drawing.anchors;
+    const points = [];
+    for (const anchor of anchors) {
+      const p2 = this._drawing.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return;
+    const options = this._drawing.polylineOptions;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(points[i].x * pixelRatio, points[i].y * pixelRatio);
+    }
+    ctx.stroke();
+    if (options.showVertices) {
+      const vertexRadius = (options.vertexRadius ?? 4) * pixelRatio;
+      ctx.fillStyle = this._drawing.style.lineColor || "#2962FF";
+      for (const point of points) {
+        ctx.beginPath();
+        ctx.arc(
+          point.x * pixelRatio,
+          point.y * pixelRatio,
+          vertexRadius,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+      ctx.fillStyle = "#ffffff";
+      const innerRadius = vertexRadius * 0.5;
+      for (const point of points) {
+        ctx.beginPath();
+        ctx.arc(
+          point.x * pixelRatio,
+          point.y * pixelRatio,
+          innerRadius,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = points.map((p2, i) => ({
+        index: i,
+        x: p2.x,
+        y: p2.y,
+        radius: 6
+      }));
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Polyline = class _Polyline extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showVertices, vertexRadius, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "polyline");
+    __publicField(this, "_polylineOptions");
+    this._polylineOptions = {
+      ...this._options,
+      showVertices: showVertices ?? true,
+      vertexRadius: vertexRadius ?? 4
+    };
+  }
+  get polylineOptions() {
+    return this._polylineOptions;
+  }
+  setPolylineOptions(options) {
+    this._polylineOptions = { ...this._polylineOptions, ...options };
+    this.requestUpdate();
+  }
+  /**
+   * Add a point to the polyline
+   */
+  addPoint(anchor) {
+    this._anchors.push(anchor);
+    this.requestUpdate();
+  }
+  /**
+   * Insert a point at a specific index
+   */
+  insertPoint(index, anchor) {
+    this._anchors.splice(index, 0, anchor);
+    this.requestUpdate();
+  }
+  /**
+   * Remove a point at a specific index
+   */
+  removePoint(index) {
+    if (this._anchors.length > 2) {
+      this._anchors.splice(index, 1);
+      this.requestUpdate();
+    }
+  }
+  isValid() {
+    return this._anchors.length >= _Polyline.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new PolylinePaneView(this)];
+  }
+  computeGeometry(viewport) {
+    if (!this.isValid()) return [];
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points,
+      closed: false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    if (!this.isValid()) return false;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    if (points.length < 2) return false;
+    const vertexRadius = this._polylineOptions.vertexRadius ?? 4;
+    for (const p2 of points) {
+      if (distanceBetweenPoints(point, p2) <= vertexRadius + _Polyline.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    for (let i = 0; i < points.length - 1; i++) {
+      const dist = distanceToLineSegment(point, points[i], points[i + 1]);
+      if (dist <= _Polyline.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  }
+  /**
+   * Get total length of the polyline
+   */
+  getTotalLength(viewport) {
+    if (!this.isValid()) return 0;
+    const points = [];
+    for (const anchor of this._anchors) {
+      const p2 = this.anchorToPixel(anchor, viewport);
+      if (p2) points.push(p2);
+    }
+    let totalLength = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      totalLength += distanceBetweenPoints(points[i], points[i + 1]);
+    }
+    return totalLength;
+  }
+  clone(newId) {
+    return new _Polyline(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._polylineOptions }
+    );
+  }
+  static create(id, points, style, options) {
+    return new _Polyline(id, points, style, options);
+  }
+};
+__publicField(_Polyline, "REQUIRED_ANCHORS", 2);
+__publicField(_Polyline, "HIT_THRESHOLD", 5);
+let Polyline = _Polyline;
+class CurvePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new CurvePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class CurvePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const controlPts = this._drawing.getControlPointsPixels(viewport);
+    if (!controlPts) return;
+    const { start, control1, control2, end } = controlPts;
+    const options = this._drawing.curveOptions;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.showControlLines) {
+      ctx.save();
+      ctx.strokeStyle = this._drawing.style.lineColor || "#2962FF";
+      ctx.globalAlpha = 0.3;
+      ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+      ctx.lineTo(control1.x * pixelRatio, control1.y * pixelRatio);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(control2.x * pixelRatio, control2.y * pixelRatio);
+      ctx.lineTo(end.x * pixelRatio, end.y * pixelRatio);
+      ctx.stroke();
+      ctx.restore();
+    }
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.beginPath();
+    ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+    ctx.bezierCurveTo(
+      control1.x * pixelRatio,
+      control1.y * pixelRatio,
+      control2.x * pixelRatio,
+      control2.y * pixelRatio,
+      end.x * pixelRatio,
+      end.y * pixelRatio
+    );
+    ctx.stroke();
+    if (options.showControlLines) {
+      const markerRadius = 4 * pixelRatio;
+      ctx.fillStyle = this._drawing.style.lineColor || "#2962FF";
+      ctx.beginPath();
+      ctx.arc(control1.x * pixelRatio, control1.y * pixelRatio, markerRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = this._drawing.style.lineColor || "#2962FF";
+      ctx.lineWidth = 2 * pixelRatio;
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(control2.x * pixelRatio, control2.y * pixelRatio, markerRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fill();
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = [
+        { index: 0, x: start.x, y: start.y, radius: 6 },
+        { index: 1, x: control1.x, y: control1.y, radius: 6 },
+        { index: 2, x: control2.x, y: control2.y, radius: 6 },
+        { index: 3, x: end.x, y: end.y, radius: 6 }
+      ];
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _Curve = class _Curve extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showControlLines, resolution, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "curve");
+    __publicField(this, "_curveOptions");
+    this._curveOptions = {
+      ...this._options,
+      showControlLines: showControlLines ?? true,
+      resolution: resolution ?? 50
+    };
+  }
+  get curveOptions() {
+    return this._curveOptions;
+  }
+  setCurveOptions(options) {
+    this._curveOptions = { ...this._curveOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _Curve.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new CurvePaneView(this)];
+  }
+  /**
+   * Get points along the bezier curve
+   */
+  getCurvePoints(viewport) {
+    if (!this.isValid()) return null;
+    const p0 = this.anchorToPixel(this._anchors[0], viewport);
+    const p1 = this.anchorToPixel(this._anchors[1], viewport);
+    const p2 = this.anchorToPixel(this._anchors[2], viewport);
+    const p3 = this.anchorToPixel(this._anchors[3], viewport);
+    if (!p0 || !p1 || !p2 || !p3) return null;
+    const resolution = this._curveOptions.resolution ?? 50;
+    const points = [];
+    for (let i = 0; i <= resolution; i++) {
+      const t = i / resolution;
+      points.push(this.cubicBezier(p0, p1, p2, p3, t));
+    }
+    return points;
+  }
+  /**
+   * Get the control points for visualization
+   */
+  getControlPointsPixels(viewport) {
+    if (!this.isValid()) return null;
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const control1 = this.anchorToPixel(this._anchors[1], viewport);
+    const control2 = this.anchorToPixel(this._anchors[2], viewport);
+    const end = this.anchorToPixel(this._anchors[3], viewport);
+    if (!start || !control1 || !control2 || !end) return null;
+    return { start, control1, control2, end };
+  }
+  cubicBezier(p0, p1, p2, p3, t) {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const mt2 = 1 - t;
+    const mt22 = mt2 * mt2;
+    const mt3 = mt22 * mt2;
+    return {
+      x: mt3 * p0.x + 3 * mt22 * t * p1.x + 3 * mt2 * t2 * p2.x + t3 * p3.x,
+      y: mt3 * p0.y + 3 * mt22 * t * p1.y + 3 * mt2 * t2 * p2.y + t3 * p3.y
+    };
+  }
+  computeGeometry(viewport) {
+    const curvePoints = this.getCurvePoints(viewport);
+    if (!curvePoints || curvePoints.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points: curvePoints,
+      closed: false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    const curvePoints = this.getCurvePoints(viewport);
+    if (!curvePoints || curvePoints.length < 2) return false;
+    for (let i = 0; i < curvePoints.length - 1; i++) {
+      const p1 = curvePoints[i];
+      const p2 = curvePoints[i + 1];
+      const dist = this.distanceToSegment(point, p1, p2);
+      if (dist <= _Curve.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    const controlPts = this.getControlPointsPixels(viewport);
+    if (controlPts) {
+      if (distanceBetweenPoints(point, controlPts.start) <= _Curve.HIT_THRESHOLD * 2) return true;
+      if (distanceBetweenPoints(point, controlPts.control1) <= _Curve.HIT_THRESHOLD * 2) return true;
+      if (distanceBetweenPoints(point, controlPts.control2) <= _Curve.HIT_THRESHOLD * 2) return true;
+      if (distanceBetweenPoints(point, controlPts.end) <= _Curve.HIT_THRESHOLD * 2) return true;
+    }
+    return false;
+  }
+  distanceToSegment(point, p1, p2) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const lengthSq = dx * dx + dy * dy;
+    if (lengthSq === 0) {
+      return distanceBetweenPoints(point, p1);
+    }
+    let t = ((point.x - p1.x) * dx + (point.y - p1.y) * dy) / lengthSq;
+    t = Math.max(0, Math.min(1, t));
+    const projection = {
+      x: p1.x + t * dx,
+      y: p1.y + t * dy
+    };
+    return distanceBetweenPoints(point, projection);
+  }
+  clone(newId) {
+    return new _Curve(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._curveOptions }
+    );
+  }
+  static create(id, start, control1, control2, end, style, options) {
+    return new _Curve(id, [start, control1, control2, end], style, options);
+  }
+};
+__publicField(_Curve, "REQUIRED_ANCHORS", 4);
+__publicField(_Curve, "HIT_THRESHOLD", 5);
+let Curve = _Curve;
+class DoubleCurvePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new DoubleCurvePaneRenderer(drawing);
+  }
+  zOrder() {
+    return "normal";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class DoubleCurvePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    const { context: ctx, horizontalPixelRatio } = scope;
+    const pixelRatio = horizontalPixelRatio;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    if (!this._drawing.options.visible) return;
+    if (!this._drawing.isValid()) return;
+    const mainPts = this._drawing.getMainPoints(viewport);
+    const ctrlPts = this._drawing.getBezierControlPoints(viewport);
+    if (!mainPts || !ctrlPts) return;
+    const { start, middle, end } = mainPts;
+    const { cp1, cp2, cp3, cp4 } = ctrlPts;
+    const options = this._drawing.doubleCurveOptions;
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    if (options.showControlPoints) {
+      ctx.save();
+      ctx.strokeStyle = this._drawing.style.lineColor || "#2962FF";
+      ctx.globalAlpha = 0.3;
+      ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
+      ctx.lineWidth = 1 * pixelRatio;
+      ctx.beginPath();
+      ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+      ctx.lineTo(cp1.x * pixelRatio, cp1.y * pixelRatio);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cp2.x * pixelRatio, cp2.y * pixelRatio);
+      ctx.lineTo(middle.x * pixelRatio, middle.y * pixelRatio);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(middle.x * pixelRatio, middle.y * pixelRatio);
+      ctx.lineTo(cp3.x * pixelRatio, cp3.y * pixelRatio);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cp4.x * pixelRatio, cp4.y * pixelRatio);
+      ctx.lineTo(end.x * pixelRatio, end.y * pixelRatio);
+      ctx.stroke();
+      ctx.restore();
+    }
+    applyStyle(ctx, this._drawing.style, pixelRatio);
+    ctx.beginPath();
+    ctx.moveTo(start.x * pixelRatio, start.y * pixelRatio);
+    ctx.bezierCurveTo(
+      cp1.x * pixelRatio,
+      cp1.y * pixelRatio,
+      cp2.x * pixelRatio,
+      cp2.y * pixelRatio,
+      middle.x * pixelRatio,
+      middle.y * pixelRatio
+    );
+    ctx.bezierCurveTo(
+      cp3.x * pixelRatio,
+      cp3.y * pixelRatio,
+      cp4.x * pixelRatio,
+      cp4.y * pixelRatio,
+      end.x * pixelRatio,
+      end.y * pixelRatio
+    );
+    ctx.stroke();
+    if (options.showControlPoints) {
+      const markerRadius2 = 3 * pixelRatio;
+      ctx.fillStyle = this._drawing.style.lineColor || "#2962FF";
+      ctx.globalAlpha = 0.5;
+      for (const pt2 of [cp1, cp2, cp3, cp4]) {
+        ctx.beginPath();
+        ctx.arc(pt2.x * pixelRatio, pt2.y * pixelRatio, markerRadius2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    const markerRadius = 4 * pixelRatio;
+    ctx.fillStyle = this._drawing.style.lineColor || "#2962FF";
+    for (const pt2 of [start, middle, end]) {
+      ctx.beginPath();
+      ctx.arc(pt2.x * pixelRatio, pt2.y * pixelRatio, markerRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = [
+        { index: 0, x: start.x, y: start.y, radius: 6 },
+        { index: 1, x: middle.x, y: middle.y, radius: 6 },
+        { index: 2, x: end.x, y: end.y, radius: 6 }
+      ];
+      drawControlPoints(ctx, controlPoints, null, pixelRatio);
+    }
+  }
+}
+const _DoubleCurve = class _DoubleCurve extends Drawing {
+  constructor(id, anchors = [], style = {}, options = {}) {
+    const { showControlPoints, curvature, resolution, ...baseOptions } = options;
+    super(id, anchors, style, baseOptions);
+    __publicField(this, "type", "double-curve");
+    __publicField(this, "_doubleCurveOptions");
+    this._doubleCurveOptions = {
+      ...this._options,
+      showControlPoints: showControlPoints ?? false,
+      curvature: curvature ?? 0.5,
+      resolution: resolution ?? 50
+    };
+  }
+  get doubleCurveOptions() {
+    return this._doubleCurveOptions;
+  }
+  setDoubleCurveOptions(options) {
+    this._doubleCurveOptions = { ...this._doubleCurveOptions, ...options };
+    this.requestUpdate();
+  }
+  isValid() {
+    return this._anchors.length >= _DoubleCurve.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new DoubleCurvePaneView(this)];
+  }
+  /**
+   * Get the three main points
+   */
+  getMainPoints(viewport) {
+    if (!this.isValid()) return null;
+    const start = this.anchorToPixel(this._anchors[0], viewport);
+    const middle = this.anchorToPixel(this._anchors[1], viewport);
+    const end = this.anchorToPixel(this._anchors[2], viewport);
+    if (!start || !middle || !end) return null;
+    return { start, middle, end };
+  }
+  /**
+   * Calculate bezier control points for the S-curve
+   */
+  getBezierControlPoints(viewport) {
+    const mainPts = this.getMainPoints(viewport);
+    if (!mainPts) return null;
+    const { start, middle, end } = mainPts;
+    const curvature = this._doubleCurveOptions.curvature ?? 0.5;
+    const dx1 = middle.x - start.x;
+    const dx2 = end.x - middle.x;
+    const cp1 = {
+      x: start.x + dx1 * curvature,
+      y: start.y
+    };
+    const cp2 = {
+      x: middle.x - dx1 * curvature,
+      y: middle.y
+    };
+    const cp3 = {
+      x: middle.x + dx2 * curvature,
+      y: middle.y
+    };
+    const cp4 = {
+      x: end.x - dx2 * curvature,
+      y: end.y
+    };
+    return { cp1, cp2, cp3, cp4 };
+  }
+  /**
+   * Get points along the S-curve
+   */
+  getCurvePoints(viewport) {
+    const mainPts = this.getMainPoints(viewport);
+    const ctrlPts = this.getBezierControlPoints(viewport);
+    if (!mainPts || !ctrlPts) return null;
+    const { start, middle, end } = mainPts;
+    const { cp1, cp2, cp3, cp4 } = ctrlPts;
+    const resolution = this._doubleCurveOptions.resolution ?? 50;
+    const halfRes = Math.floor(resolution / 2);
+    const points = [];
+    for (let i = 0; i <= halfRes; i++) {
+      const t = i / halfRes;
+      points.push(this.cubicBezier(start, cp1, cp2, middle, t));
+    }
+    for (let i = 1; i <= halfRes; i++) {
+      const t = i / halfRes;
+      points.push(this.cubicBezier(middle, cp3, cp4, end, t));
+    }
+    return points;
+  }
+  cubicBezier(p0, p1, p2, p3, t) {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const mt2 = 1 - t;
+    const mt22 = mt2 * mt2;
+    const mt3 = mt22 * mt2;
+    return {
+      x: mt3 * p0.x + 3 * mt22 * t * p1.x + 3 * mt2 * t2 * p2.x + t3 * p3.x,
+      y: mt3 * p0.y + 3 * mt22 * t * p1.y + 3 * mt2 * t2 * p2.y + t3 * p3.y
+    };
+  }
+  computeGeometry(viewport) {
+    const curvePoints = this.getCurvePoints(viewport);
+    if (!curvePoints || curvePoints.length < 2) return [];
+    const polygonGeometry = {
+      type: "polygon",
+      points: curvePoints,
+      closed: false
+    };
+    return [polygonGeometry];
+  }
+  testHit(point, viewport) {
+    const curvePoints = this.getCurvePoints(viewport);
+    if (!curvePoints || curvePoints.length < 2) return false;
+    for (let i = 0; i < curvePoints.length - 1; i++) {
+      const p1 = curvePoints[i];
+      const p2 = curvePoints[i + 1];
+      const dist = this.distanceToSegment(point, p1, p2);
+      if (dist <= _DoubleCurve.HIT_THRESHOLD) {
+        return true;
+      }
+    }
+    const mainPts = this.getMainPoints(viewport);
+    if (mainPts) {
+      if (distanceBetweenPoints(point, mainPts.start) <= _DoubleCurve.HIT_THRESHOLD * 2) return true;
+      if (distanceBetweenPoints(point, mainPts.middle) <= _DoubleCurve.HIT_THRESHOLD * 2) return true;
+      if (distanceBetweenPoints(point, mainPts.end) <= _DoubleCurve.HIT_THRESHOLD * 2) return true;
+    }
+    return false;
+  }
+  distanceToSegment(point, p1, p2) {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const lengthSq = dx * dx + dy * dy;
+    if (lengthSq === 0) {
+      return distanceBetweenPoints(point, p1);
+    }
+    let t = ((point.x - p1.x) * dx + (point.y - p1.y) * dy) / lengthSq;
+    t = Math.max(0, Math.min(1, t));
+    const projection = {
+      x: p1.x + t * dx,
+      y: p1.y + t * dy
+    };
+    return distanceBetweenPoints(point, projection);
+  }
+  clone(newId) {
+    return new _DoubleCurve(
+      newId,
+      [...this._anchors],
+      { ...this._style },
+      { ...this._doubleCurveOptions }
+    );
+  }
+  static create(id, start, middle, end, style, options) {
+    return new _DoubleCurve(id, [start, middle, end], style, options);
+  }
+};
+__publicField(_DoubleCurve, "REQUIRED_ANCHORS", 3);
+__publicField(_DoubleCurve, "HIT_THRESHOLD", 5);
+let DoubleCurve = _DoubleCurve;
+const TOOL_DEFINITIONS = [
+  // Line Tools
+  {
+    type: "trend-line",
+    name: "Trend Line",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new TrendLine(id, anchors, style, options)
+  },
+  {
+    type: "horizontal-line",
+    name: "Horizontal Line",
+    category: "line",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new HorizontalLine(id, anchors, style, options)
+  },
+  {
+    type: "vertical-line",
+    name: "Vertical Line",
+    category: "line",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new VerticalLine(id, anchors, style, options)
+  },
+  {
+    type: "ray",
+    name: "Ray",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Ray(id, anchors, style, options)
+  },
+  {
+    type: "arrow",
+    name: "Arrow",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Arrow(id, anchors, style, options)
+  },
+  {
+    type: "extended-line",
+    name: "Extended Line",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new ExtendedLine(id, anchors, style, options)
+  },
+  {
+    type: "cross-line",
+    name: "Cross Line",
+    category: "line",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new CrossLine(id, anchors, style, options)
+  },
+  {
+    type: "info-line",
+    name: "Info Line",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new InfoLine(id, anchors, style, options)
+  },
+  {
+    type: "trend-angle",
+    name: "Trend Angle",
+    category: "line",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new TrendAngle(id, anchors, style, options)
+  },
+  {
+    type: "horizontal-ray",
+    name: "Horizontal Ray",
+    category: "line",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new HorizontalRay(id, anchors, style, options)
+  },
+  // Shape Tools
+  {
+    type: "rectangle",
+    name: "Rectangle",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Rectangle(id, anchors, style, options)
+  },
+  {
+    type: "circle",
+    name: "Circle",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Circle(id, anchors, style, options)
+  },
+  {
+    type: "triangle",
+    name: "Triangle",
+    category: "shape",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new Triangle(id, anchors, style, options)
+  },
+  {
+    type: "price-range",
+    name: "Price Range",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new PriceRange(id, anchors, style, options)
+  },
+  // Channel Tools
+  {
+    type: "parallel-channel",
+    name: "Parallel Channel",
+    category: "channel",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new ParallelChannel(id, anchors, style, options)
+  },
+  {
+    type: "regression-trend",
+    name: "Regression Trend",
+    category: "channel",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new RegressionTrend(id, anchors, style, options)
+  },
+  {
+    type: "flat-top-bottom",
+    name: "Flat Top/Bottom",
+    category: "channel",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new FlatTopBottom(id, anchors, style, options)
+  },
+  {
+    type: "disjoint-channel",
+    name: "Disjoint Channel",
+    category: "channel",
+    requiredAnchors: 4,
+    factory: (id, anchors, style, options) => new DisjointChannel(id, anchors, style, options)
+  },
+  {
+    type: "fib-retracement",
+    name: "Fibonacci Retracement",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibRetracement(id, anchors, style, options)
+  },
+  // Fibonacci Tools
+  {
+    type: "fib-extension",
+    name: "Fibonacci Extension",
+    category: "fibonacci",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new FibExtension(id, anchors, style, options)
+  },
+  {
+    type: "fib-channel",
+    name: "Fibonacci Channel",
+    category: "fibonacci",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new FibChannel(id, anchors, style, options)
+  },
+  {
+    type: "fib-time-zone",
+    name: "Fibonacci Time Zone",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibTimeZone(id, anchors, style, options)
+  },
+  {
+    type: "fib-speed-fan",
+    name: "Fibonacci Speed Fan",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibSpeedFan(id, anchors, style, options)
+  },
+  {
+    type: "fib-time-extension",
+    name: "Trend-Based Fib Time",
+    category: "fibonacci",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new FibTimeExtension(id, anchors, style, options)
+  },
+  {
+    type: "fib-circles",
+    name: "Fibonacci Circles",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibCircles(id, anchors, style, options)
+  },
+  {
+    type: "fib-spiral",
+    name: "Fibonacci Spiral",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibSpiral(id, anchors, style, options)
+  },
+  {
+    type: "fib-arcs",
+    name: "Fibonacci Arcs",
+    category: "fibonacci",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FibArcs(id, anchors, style, options)
+  },
+  {
+    type: "fib-wedge",
+    name: "Fibonacci Wedge",
+    category: "fibonacci",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new FibWedge(id, anchors, style, options)
+  },
+  {
+    type: "pitchfan",
+    name: "Pitchfan",
+    category: "fibonacci",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new Pitchfan(id, anchors, style, options)
+  },
+  // Pitchfork Tools
+  {
+    type: "andrews-pitchfork",
+    name: "Andrews' Pitchfork",
+    category: "pitchfork",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new AndrewsPitchfork(id, anchors, style, options)
+  },
+  {
+    type: "schiff-pitchfork",
+    name: "Schiff Pitchfork",
+    category: "pitchfork",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new SchiffPitchfork(id, anchors, style, options)
+  },
+  {
+    type: "modified-schiff-pitchfork",
+    name: "Modified Schiff Pitchfork",
+    category: "pitchfork",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new ModifiedSchiffPitchfork(id, anchors, style, options)
+  },
+  {
+    type: "inside-pitchfork",
+    name: "Inside Pitchfork",
+    category: "pitchfork",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new InsidePitchfork(id, anchors, style, options)
+  },
+  // Gann Tools
+  {
+    type: "gann-box",
+    name: "Gann Box",
+    category: "gann",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new GannBox(id, anchors, style, options)
+  },
+  {
+    type: "gann-fan",
+    name: "Gann Fan",
+    category: "gann",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new GannFan(id, anchors, style, options)
+  },
+  {
+    type: "gann-square-fixed",
+    name: "Gann Square Fixed",
+    category: "gann",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new GannSquareFixed(id, anchors, style, options)
+  },
+  {
+    type: "gann-square",
+    name: "Gann Square",
+    category: "gann",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new GannSquare(id, anchors, style, options)
+  },
+  // Forecasting Tools
+  {
+    type: "long-position",
+    name: "Long Position",
+    category: "forecasting",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new LongPosition(id, anchors, style, options)
+  },
+  {
+    type: "short-position",
+    name: "Short Position",
+    category: "forecasting",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new ShortPosition(id, anchors, style, options)
+  },
+  {
+    type: "date-range",
+    name: "Date Range",
+    category: "measurement",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new DateRange(id, anchors, style, options)
+  },
+  {
+    type: "date-price-range",
+    name: "Date and Price Range",
+    category: "measurement",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new DatePriceRange(id, anchors, style, options)
+  },
+  {
+    type: "projection",
+    name: "Projection",
+    category: "forecasting",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new Projection(id, anchors, style, options)
+  },
+  // Annotation Tools
+  {
+    type: "text-annotation",
+    name: "Text",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new TextAnnotation(id, anchors, style, options)
+  },
+  {
+    type: "callout",
+    name: "Callout",
+    category: "annotation",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Callout(id, anchors, style, options)
+  },
+  {
+    type: "brush",
+    name: "Brush",
+    category: "annotation",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Brush(id, anchors, style, options)
+  },
+  {
+    type: "highlighter",
+    name: "Highlighter",
+    category: "annotation",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Highlighter(id, anchors, style, options)
+  },
+  {
+    type: "arrow-marker",
+    name: "Arrow Marker",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new ArrowMarker(id, anchors, style, options)
+  },
+  {
+    type: "arrow-mark-up",
+    name: "Arrow Mark Up",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new ArrowMarkUp(id, anchors, style, options)
+  },
+  {
+    type: "arrow-mark-down",
+    name: "Arrow Mark Down",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new ArrowMarkDown(id, anchors, style, options)
+  },
+  // Additional Shape Tools
+  {
+    type: "ellipse",
+    name: "Ellipse",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Ellipse(id, anchors, style, options)
+  },
+  {
+    type: "arc",
+    name: "Arc",
+    category: "shape",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new Arc(id, anchors, style, options)
+  },
+  {
+    type: "rotated-rectangle",
+    name: "Rotated Rectangle",
+    category: "shape",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new RotatedRectangle(id, anchors, style, options)
+  },
+  {
+    type: "path",
+    name: "Path",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Path(id, anchors, style, options)
+  },
+  {
+    type: "polyline",
+    name: "Polyline",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Polyline(id, anchors, style, options)
+  },
+  {
+    type: "curve",
+    name: "Curve",
+    category: "shape",
+    requiredAnchors: 4,
+    factory: (id, anchors, style, options) => new Curve(id, anchors, style, options)
+  },
+  {
+    type: "double-curve",
+    name: "Double Curve",
+    category: "shape",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new DoubleCurve(id, anchors, style, options)
+  },
+  // Additional Annotation Tools
+  {
+    type: "anchored-text",
+    name: "Anchored Text",
+    category: "annotation",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new AnchoredText(id, anchors, style, options)
+  },
+  {
+    type: "note",
+    name: "Note",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new Note(id, anchors, style, options)
+  },
+  {
+    type: "price-note",
+    name: "Price Note",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new PriceNote(id, anchors, style, options)
+  },
+  {
+    type: "price-label",
+    name: "Price Label",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new PriceLabel(id, anchors, style, options)
+  },
+  {
+    type: "flag-mark",
+    name: "Flag Mark",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new FlagMark(id, anchors, style, options)
+  },
+  {
+    type: "pin",
+    name: "Pin",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new Pin(id, anchors, style, options)
+  },
+  {
+    type: "comment",
+    name: "Comment",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new Comment(id, anchors, style, options)
+  },
+  {
+    type: "signpost",
+    name: "Signpost",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new Signpost(id, anchors, style, options)
+  },
+  {
+    type: "table",
+    name: "Table",
+    category: "annotation",
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new Table(id, anchors, style, options)
+  },
+  {
+    type: "forecast",
+    name: "Forecast",
+    category: "forecasting",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new Forecast(id, anchors, style, options)
+  },
+  {
+    type: "bars-pattern",
+    name: "Bars Pattern",
+    category: "forecasting",
+    requiredAnchors: 3,
+    factory: (id, anchors, style, options) => new BarsPattern(id, anchors, style, options)
+  }
+];
+const _ToolRegistry = class _ToolRegistry {
+  constructor() {
+    __publicField(this, "_tools", /* @__PURE__ */ new Map());
+    for (const tool of TOOL_DEFINITIONS) {
+      this._tools.set(tool.type, tool);
+    }
+  }
+  static getInstance() {
+    if (!_ToolRegistry._instance) {
+      _ToolRegistry._instance = new _ToolRegistry();
+    }
+    return _ToolRegistry._instance;
+  }
+  /**
+   * Register a custom tool
+   */
+  register(entry) {
+    this._tools.set(entry.type, entry);
+  }
+  /**
+   * Get tool definition by type
+   */
+  get(type) {
+    return this._tools.get(type);
+  }
+  /**
+   * Get all tool definitions
+   */
+  getAll() {
+    return Array.from(this._tools.values());
+  }
+  /**
+   * Get tools by category
+   */
+  getByCategory(category) {
+    return Array.from(this._tools.values()).filter((t) => t.category === category);
+  }
+  /**
+   * Get all categories
+   */
+  getCategories() {
+    const categories = /* @__PURE__ */ new Set();
+    for (const tool of this._tools.values()) {
+      categories.add(tool.category);
+    }
+    return Array.from(categories);
+  }
+  /**
+   * Create a drawing instance
+   */
+  createDrawing(type, id, anchors, style, options) {
+    const entry = this._tools.get(type);
+    if (!entry) return null;
+    return entry.factory(id, anchors, style, options);
+  }
+  /**
+   * Check if a tool type is registered
+   */
+  has(type) {
+    return this._tools.has(type);
+  }
+};
+__publicField(_ToolRegistry, "_instance");
+let ToolRegistry = _ToolRegistry;
+function getToolRegistry() {
+  return ToolRegistry.getInstance();
+}
+const PREVIEW_ID = "__preview__";
+const DEFAULT_STYLE = {
+  lineColor: "#2962FF",
+  lineWidth: 2,
+  fillColor: "rgba(41, 98, 255, 0.15)",
+  fillOpacity: 0.15
+};
+const managers = /* @__PURE__ */ new Map();
+function forwardEvent(state, ev) {
+  if (ev.drawing && ev.drawing.id === PREVIEW_ID) return;
+  const serialized = ev.drawing && typeof ev.drawing.toJSON === "function" ? ev.drawing.toJSON() : null;
+  const drawingId = ev.drawingId ?? (ev.drawing ? ev.drawing.id : null);
+  if (drawingId === PREVIEW_ID) return;
+  try {
+    state.dotnetRef.invokeMethodAsync("OnDrawingEvent", ev.type, {
+      type: ev.type,
+      drawingId,
+      drawing: serialized
+    });
+  } catch (e2) {
+    console.error("drawing event dispatch failed", e2);
+  }
+}
+function anchorFromEvent(state, event) {
+  const rect = state.container.getBoundingClientRect();
+  const x2 = event.clientX - rect.left;
+  const y2 = event.clientY - rect.top;
+  const time = state.chart.timeScale().coordinateToTime(x2);
+  const price = state.series.coordinateToPrice(y2);
+  if (time === null || price === null) return null;
+  return { time, price };
+}
+function nudge(state) {
+  try {
+    state.chart.applyOptions({});
+  } catch (_2) {
+  }
+}
+function removePreview(state) {
+  if (state.previewDrawing) {
+    try {
+      state.manager.removeDrawing(PREVIEW_ID);
+    } catch (_2) {
+    }
+    state.previewDrawing = null;
+  }
+}
+function updatePreview(state, mouseAnchor) {
+  const previewAnchors = [...state.pendingAnchors];
+  while (previewAnchors.length < state.requiredAnchors) previewAnchors.push({ ...mouseAnchor });
+  removePreview(state);
+  const registry = getToolRegistry();
+  state.previewDrawing = registry.createDrawing(state.activeTool, PREVIEW_ID, previewAnchors, state.style);
+  if (state.previewDrawing) state.manager.addDrawing(state.previewDrawing);
+}
+function onClick(state, event) {
+  if (!state.activeTool) return;
+  const anchor = anchorFromEvent(state, event);
+  if (!anchor) return;
+  state.pendingAnchors.push(anchor);
+  if (state.pendingAnchors.length >= state.requiredAnchors) {
+    removePreview(state);
+    const id = `d-${++state.idCounter}`;
+    const registry = getToolRegistry();
+    const drawing = registry.createDrawing(state.activeTool, id, [...state.pendingAnchors], state.style);
+    state.pendingAnchors = [];
+    if (drawing) {
+      state.manager.addDrawing(drawing);
+      state.manager.selectDrawing(id);
+      nudge(state);
+    }
+  } else {
+    updatePreview(state, anchor);
+  }
+}
+function onMouseMove(state, event) {
+  if (!state.activeTool || state.pendingAnchors.length === 0) return;
+  const anchor = anchorFromEvent(state, event);
+  if (!anchor) return;
+  const updateIndex = state.pendingAnchors.length;
+  if (state.previewDrawing && updateIndex < state.requiredAnchors) {
+    state.previewDrawing.updateAnchor(updateIndex, anchor);
+  } else {
+    updatePreview(state, anchor);
+  }
+}
+function onKeyDown(state, event) {
+  if (event.key === "Escape") {
+    removePreview(state);
+    state.pendingAnchors = [];
+  }
+}
+function enableDrawing(guid, anchorSeriesId, dotnetRef) {
+  const handle = _getChartHandle(guid);
+  const anchor = _getSeries(guid, anchorSeriesId);
+  if (!handle || !anchor) return;
+  if (managers.has(guid)) disableDrawing(guid);
+  const manager = new DrawingManager();
+  manager.attach(handle.api, anchor, handle.container);
+  const state = {
+    manager,
+    chart: handle.api,
+    series: anchor,
+    container: handle.container,
+    dotnetRef,
+    anchorSeriesId,
+    activeTool: null,
+    requiredAnchors: 2,
+    pendingAnchors: [],
+    style: DEFAULT_STYLE,
+    idCounter: 0,
+    previewDrawing: null,
+    unsubs: []
+  };
+  state.clickHandler = (e2) => onClick(state, e2);
+  state.moveHandler = (e2) => onMouseMove(state, e2);
+  state.keyHandler = (e2) => onKeyDown(state, e2);
+  handle.container.addEventListener("click", state.clickHandler);
+  handle.container.addEventListener("mousemove", state.moveHandler);
+  document.addEventListener("keydown", state.keyHandler);
+  for (const type of ["drawing:added", "drawing:removed", "drawing:updated", "drawing:selected", "drawing:deselected", "drawing:cleared"]) {
+    state.unsubs.push(manager.on(type, (ev) => forwardEvent(state, ev)));
+  }
+  managers.set(guid, state);
+}
+function disableDrawing(guid) {
+  const state = managers.get(guid);
+  if (!state) return;
+  removePreview(state);
+  state.container.removeEventListener("click", state.clickHandler);
+  state.container.removeEventListener("mousemove", state.moveHandler);
+  document.removeEventListener("keydown", state.keyHandler);
+  for (const unsub of state.unsubs) {
+    try {
+      unsub();
+    } catch (_2) {
+    }
+  }
+  try {
+    state.manager.detach();
+  } catch (_2) {
+  }
+  managers.delete(guid);
+}
+function setActiveTool(guid, toolType, style) {
+  const state = managers.get(guid);
+  if (!state) return;
+  const def = getToolRegistry().get(toolType);
+  removePreview(state);
+  state.activeTool = toolType;
+  state.requiredAnchors = def ? def.requiredAnchors : 2;
+  state.style = style ? { ...DEFAULT_STYLE, ...pruneNull(style) } : DEFAULT_STYLE;
+  state.pendingAnchors = [];
+  state.manager.setActiveTool(toolType);
+}
+function clearActiveTool(guid) {
+  const state = managers.get(guid);
+  if (!state) return;
+  removePreview(state);
+  state.activeTool = null;
+  state.pendingAnchors = [];
+  state.manager.setActiveTool(null);
+}
+function deleteSelectedDrawing(guid) {
+  const state = managers.get(guid);
+  if (!state) return;
+  const selected = state.manager.getSelectedDrawing();
+  if (selected) {
+    state.manager.removeDrawing(selected.id);
+    nudge(state);
+  }
+}
+function clearDrawings(guid) {
+  const state = managers.get(guid);
+  if (!state) return;
+  removePreview(state);
+  state.manager.clearAll();
+  nudge(state);
+}
+function getDrawings(guid) {
+  const state = managers.get(guid);
+  if (!state) return [];
+  return state.manager.exportDrawings().filter((d2) => d2.id !== PREVIEW_ID);
+}
+function loadDrawings(guid, serialized) {
+  const state = managers.get(guid);
+  if (!state) return;
+  removePreview(state);
+  state.manager.clearAll();
+  const registry = getToolRegistry();
+  state.manager.importDrawings(serialized || [], (type, data) => registry.createDrawing(type, data.id, data.anchors, pruneNull(data.style), pruneNull(data.options)));
+  nudge(state);
+}
+_onDispose(disableDrawing);
 export {
   _getChartHandle,
   _getSeries,
   _liveChartCount,
   _liveSubscriptionCount,
+  _onDispose,
   addPriceLine,
   addSeries,
   applyChartOptions,
   applyPriceScaleOptions,
   applyTimeScaleOptions,
   barsInLogicalRange,
+  clearActiveTool,
+  clearDrawings,
   createChart,
+  deleteSelectedDrawing,
+  disableDrawing,
   disposeChart,
+  enableDrawing,
   fitContent,
+  getDrawings,
+  loadDrawings,
   pinPriceScale,
+  pruneNull,
   removePriceLine,
   removeSeries,
+  setActiveTool,
   setIconMarkersPrimitive,
   setLineOverBarPrimitive,
   setMarkers,

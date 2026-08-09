@@ -22,6 +22,7 @@
     [Parameter] public EventCallback<ChartClickEvent> OnClick { get; set; }
     [Parameter] public EventCallback<VisibleTimeRangeChangedEvent> OnVisibleTimeRangeChanged { get; set; }
     [Parameter] public EventCallback<VisibleLogicalRangeChangedEvent> OnVisibleLogicalRangeChanged { get; set; }
+    [Parameter] public EventCallback<DrawingChangedEvent> OnDrawingChanged { get; set; }
 
     public string ChartId => _chartId;
 
@@ -118,6 +119,32 @@
         _interop?.SetIconMarkersPrimitiveAsync(anchor.ChartId, anchor.SeriesId, key, markers)
             ?? ValueTask.CompletedTask;
 
+    public ValueTask EnableDrawingAsync(SeriesHandle anchor) =>
+        _interop is not null && _dotnetRef is not null
+            ? _interop.EnableDrawingAsync(_chartId, anchor.SeriesId, _dotnetRef)
+            : ValueTask.CompletedTask;
+
+    public ValueTask DisableDrawingAsync() =>
+        _interop?.DisableDrawingAsync(_chartId) ?? ValueTask.CompletedTask;
+
+    public ValueTask SetActiveToolAsync(DrawingTool tool, DrawingStyle? style = null) =>
+        _interop?.SetActiveToolAsync(_chartId, tool, style) ?? ValueTask.CompletedTask;
+
+    public ValueTask ClearActiveToolAsync() =>
+        _interop?.ClearActiveToolAsync(_chartId) ?? ValueTask.CompletedTask;
+
+    public ValueTask DeleteSelectedDrawingAsync() =>
+        _interop?.DeleteSelectedDrawingAsync(_chartId) ?? ValueTask.CompletedTask;
+
+    public ValueTask ClearDrawingsAsync() =>
+        _interop?.ClearDrawingsAsync(_chartId) ?? ValueTask.CompletedTask;
+
+    public ValueTask<IReadOnlyList<Drawing>> GetDrawingsAsync() =>
+        _interop?.GetDrawingsAsync(_chartId) ?? ValueTask.FromResult<IReadOnlyList<Drawing>>([]);
+
+    public ValueTask LoadDrawingsAsync(IEnumerable<Drawing> drawings) =>
+        _interop?.LoadDrawingsAsync(_chartId, drawings) ?? ValueTask.CompletedTask;
+
     public ValueTask RemovePriceLineAsync(SeriesHandle handle, string lineId) =>
         _interop?.RemovePriceLineAsync(handle.ChartId, handle.SeriesId, lineId)
             ?? ValueTask.CompletedTask;
@@ -168,6 +195,15 @@
                 await OnVisibleLogicalRangeChanged.InvokeAsync(ParseLogicalRange(payload));
                 break;
         }
+    }
+
+    [JSInvokable]
+    public async Task OnDrawingEvent(string eventType, JsonElement payload)
+    {
+        if (!OnDrawingChanged.HasDelegate) return;
+        var wire = payload.Deserialize<DrawingEventWire>(JsonSerializerOptions.Web);
+        var drawing = wire?.Drawing is null ? null : DrawingWireMapping.FromWire(wire.Drawing);
+        await OnDrawingChanged.InvokeAsync(new DrawingChangedEvent(eventType, wire?.DrawingId, drawing));
     }
 
     private static VisibleLogicalRangeChangedEvent ParseLogicalRange(JsonElement el)

@@ -183,53 +183,86 @@ tool placement is done app-side (container click → `timeScale().coordinateToTi
 select/drag of existing drawings + events (`manager.on('drawing:added'|'drawing:removed'|'drawing:selected', cb)`, `addDrawing`/`removeDrawing`/`selectDrawing`/`getSelectedDrawing`/`getAllDrawings`/`clearAll`). Anchor = `{ time, price }`. `requiredAnchors` per tool from the registry.
 
 ## Phase 2: Interactive drawing core (DrawingManager wired end-to-end)
-Status: Not started
+Status: Complete
 
 Get **user-drawing** working with round-trip to C#, proven across drawing shapes, before
-enumerating all 68 typed records. Use a representative subset of typed records spanning each
-anchor arity (a 2-point line, a 1-point annotation, a 3-point pitchfork, a multi-anchor fib)
-so the wire + mapping is proven for every shape.
+enumerating all tools.
 
-- [ ] TS `src/interop/drawing.ts`: create/hold one `DrawingManager` per chart guid
-      (module-level Map). Exports:
-      - `enableDrawing(guid, anchorSeriesId)` → new DrawingManager, `attach(chart, series, container)`.
-      - `disableDrawing(guid)` → `detach()` + drop.
-      - `setActiveTool(guid, toolId)` / `clearActiveTool(guid)`.
-      - `deleteSelectedDrawing(guid)`, `clearDrawings(guid)`.
-      - `getDrawings(guid)` → the library's serialized array; `loadDrawings(guid, serialized)`.
-      - subscribe to `DrawingManager` events; forward to C# via a `DotNetObjectReference`
-        (mirror the existing `subscribe`/`OnChartEvent` pattern) as
-        `OnDrawingEvent(type, serializedDrawingJson)`.
-      - wire cleanup into `disposeChart`.
-      Re-export all from `src/index.ts`.
-- [ ] C# `Models/DrawingModels.cs` (new file): `DrawingTool` enum (all 68 members, ids
-      matching `tool-registry.ts`); abstract `Drawing` base (Id, Tool, Style); `DrawingStyle`
-      record; `DrawingPoint`(Time, Price); `DrawingEventKind`; plus the **representative
-      subset** of concrete records for this phase. Polymorphic (de)serialization to/from the
-      library's `SerializedDrawing` shape (System.Text.Json converter or explicit switch —
-      no AutoMapper).
-- [ ] C# `ChartInterop.cs`: `EnableDrawingAsync`, `DisableDrawingAsync`,
-      `SetActiveToolAsync(chartId, string toolId)`, `DeleteSelectedDrawingAsync`,
-      `ClearDrawingsAsync`, `GetDrawingsAsync`→`IReadOnlyList<Drawing>`,
-      `LoadDrawingsAsync(IEnumerable<Drawing>)`, `SubscribeDrawingEventsAsync(...)`.
-- [ ] C# `TradingViewChart.razor`: public wrappers — `EnableDrawingAsync(SeriesHandle
-      anchor)`, `SetActiveToolAsync(DrawingTool tool)`, `DeleteSelectedDrawingAsync()`,
-      `ClearDrawingsAsync()`, `GetDrawingsAsync()`, `LoadDrawingsAsync(IEnumerable<Drawing>)`,
-      and `EventCallback<DrawingChangedEvent> OnDrawingChanged` (+ selected/removed). Add a
-      `[JSInvokable] OnDrawingEvent` handler mapping the serialized payload → typed `Drawing`.
+- [x] TS `src/interop/drawing.ts`: one `DrawingManager` per chart guid (module Map).
+      Exports `enableDrawing(guid, anchorSeriesId, dotnetRef)` (new manager + `attach` +
+      container click/mousemove/keydown listeners for placement + event subscriptions),
+      `disableDrawing`, `setActiveTool(guid, toolId, style)`, `clearActiveTool`,
+      `deleteSelectedDrawing`, `clearDrawings`, `getDrawings` (→ serialized array),
+      `loadDrawings`. Click-to-place + rubber-band preview ported from the library's
+      `demo/main.ts` (the manager itself only selects/drags/serializes — it does NOT place
+      new drawings). Events forwarded to C# via `dotnetRef.invokeMethodAsync('OnDrawingEvent',
+      type, {type, drawingId, drawing})`. Cleanup registered through interop's new
+      `_onDispose` hook. Re-exported from `src/index.ts`.
+- [x] C# `Models/DrawingModels.cs`: `DrawingAnchor(Time, Price)`, `DrawingStyle`,
+      `DrawingOptions`, uniform `Drawing(Tool, Anchors, Style?, Options?, Id?)` record,
+      `DrawingChangedEvent`, `DrawingEventTypes`, `DrawingTool` enum (representative subset),
+      and `DrawingToolExtensions.ToToolId()`/`FromToolId()` (mechanical PascalCase↔kebab).
+      `Models/DrawingWire.cs`: internal wire DTOs mirroring `SerializedDrawing` + `DrawingWireMapping`.
+- [x] C# `ChartInterop.cs`: `EnableDrawingAsync<T>`, `DisableDrawingAsync`,
+      `SetActiveToolAsync(DrawingTool, DrawingStyle?)`, `ClearActiveToolAsync`,
+      `DeleteSelectedDrawingAsync`, `ClearDrawingsAsync`, `GetDrawingsAsync`→`IReadOnlyList<Drawing>`,
+      `LoadDrawingsAsync(IEnumerable<Drawing>)`.
+- [x] C# `TradingViewChart.razor`: public wrappers for all of the above +
+      `EventCallback<DrawingChangedEvent> OnDrawingChanged` + `[JSInvokable] OnDrawingEvent`
+      (deserializes the wire payload → typed `Drawing`).
+- [x] Showcase temp "Drawing tools" group for verification (enable, tool buttons,
+      cursor/delete/clear, save/load, load-samples, live readout).
 
 ### Verification Plan
-- `npm run typecheck && npm run build` → 0 errors; bundle exports the drawing functions.
-- `dotnet build LightWeightChart.slnx` → 0 warnings.
-- Showcase temp controls: enable drawing, `SetActiveToolAsync(DrawingTool.TrendLine)`, draw
-  a line with the mouse → appears; an `OnDrawingChanged` fires with a typed `TrendLineDrawing`;
-  `GetDrawingsAsync()` returns it; reload page + `LoadDrawingsAsync(saved)` restores it;
-  `DeleteSelectedDrawingAsync`/`ClearDrawingsAsync` remove it. Repeat for a 1-point
-  annotation, a 3-point pitchfork, and a fib to prove every anchor arity round-trips. Record
-  observations (browser automation via run/verify skill if available; else manual).
+- `npm run typecheck && npm run build` → 0 errors; `dotnet build` → 0 warnings.
+- Interactive CDP test: enable drawing, draw each of TrendLine(2)/Text(1)/Pitchfork(3)/Fib(2)
+  with simulated mouse clicks → each appears, `OnDrawingChanged` fires typed; Save →
+  Clear → Load restores all; zero console errors.
 
 ### Phase Summary
-_(write when phase completes)_
+Interactive drawing works end-to-end in **both** modes with a fully typed C# surface, and it
+is verified with real simulated mouse input.
+
+**Architecture landed.** `src/interop/drawing.ts` holds one `DrawingManager` per chart. The
+manager (copied library) owns selection, anchor-drag, events, and JSON export/import; it does
+**not** place new drawings — click-to-place is app-side, ported from the library's
+`demo/main.ts` (accumulate `{time,price}` anchors from container clicks → `registry.createDrawing`
+→ `manager.addDrawing`), with a rubber-band preview during placement. Manager events are
+forwarded to C# via `OnDrawingEvent`. Cleanup runs through a new `_onDispose(cb)` hook exported
+from `interop.ts` (avoids a circular import).
+
+**KEY DISCOVERY — serialization is uniform.** Every one of the ~66 tools serializes to the
+**same** `SerializedDrawing` shape: `{ id, type, anchors[], style, options }`. So the "typed
+records for all 68" goal collapses to **one** uniform `Drawing` record + a `DrawingTool` enum —
+no per-tool record shapes are needed for correctness. Tool ids are kebab-case
+(`trend-line`, `fib-retracement`, `schiff-pitchfork`); the enum maps mechanically via
+PascalCase↔kebab (`ToToolId`/`FromToolId`), so Phase 3 is mostly just **expanding the enum to
+all ~66 members** (+ optional per-tool named-anchor convenience records — a decision for the
+user, see below).
+
+**Repaint fix.** lightweight-charts v5 has no explicit primitive-redraw API; library drawings
+repaint only while the mouse moves. Programmatic/final changes (final placement click, load,
+delete, clear) left the canvas stale, so `drawing.ts` calls a `nudge()` (`chart.applyOptions({})`)
+after those ops — same trick as the LineOverBar/IconMarker primitives. Before this fix drawings
+existed in the manager but didn't paint until the next interaction.
+
+**Verification (all passed, zero console errors):** `tsc` 0 errors; `vite build` OK (drawing
+exports present); `dotnet build LightWeightChart.slnx` 0 warnings/0 errors. Headless-Chrome CDP
+test with **real simulated mouse clicks**: drew TrendLine (2 anchors), TextAnnotation (1),
+SchiffPitchfork (3), FibRetracement (2) — each placed, rendered, and fired `OnDrawingChanged`
+deserialized to the correct typed `Drawing` (right `Tool` + anchor count). `GetDrawingsAsync`
+returned 4 typed drawings; **Clear** → 0 (`drawing:cleared`); **Load** restored 4 and they
+re-rendered. Screenshots (`scratchpad/draw-mid.png`, `draw.png`) show the fib (7 labeled
+levels), trend line, Text box, and pitchfork channel all painted correctly.
+
+**Discovered gaps / notes for later phases:**
+- **Text tools don't round-trip their text.** `SerializedDrawing` has no text field, so
+  TextAnnotation/Callout/Note/etc. lose their text on export→import (anchors/style survive).
+  Phase 3 should extend serialization (or carry text in `options`) if text persistence matters.
+- **`DrawingTool` enum is the Phase-2 subset** (TrendLine, HorizontalLine, VerticalLine, Ray,
+  Rectangle, Circle, FibRetracement, TextAnnotation, Callout, ParallelChannel, SchiffPitchfork).
+  `FromToolId` throws `NotSupportedException` for tools not yet in the enum — Phase 3 adds the rest.
+- Showcase drawing group is **temporary** (Phase 5 replaces it with the polished panel).
 
 ## Phase 3: Typed C# records + mapping for all 68 tools
 Status: Not started

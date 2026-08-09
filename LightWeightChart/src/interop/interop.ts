@@ -44,7 +44,7 @@ const series = new Map<string, Map<string, any>>();
 const subscriptions = new Map<string, Map<string, () => void>>();
 const dotnetRefs = new Map<string, any>();
 
-function pruneNull(value: any): any {
+export function pruneNull(value: any): any {
     if (Array.isArray(value)) return value.map(pruneNull);
     if (value && typeof value === 'object') {
         const out: any = {};
@@ -559,7 +559,16 @@ export function takeScreenshot(guid: string): string | null {
     return canvas ? canvas.toDataURL('image/png') : null;
 }
 
+// Modules layered on top of the core interop (e.g. the drawing module) register
+// a cleanup callback here so disposeChart tears their per-chart state down too,
+// without interop.ts needing to import them (which would be circular).
+const disposeCallbacks: Array<(guid: string) => void> = [];
+export function _onDispose(cb: (guid: string) => void): void { disposeCallbacks.push(cb); }
+
 export function disposeChart(guid: string): void {
+    for (const cb of disposeCallbacks) {
+        try { cb(guid); } catch (_) { /* swallow */ }
+    }
     const subs = subscriptions.get(guid);
     if (subs) {
         for (const unsub of subs.values()) {

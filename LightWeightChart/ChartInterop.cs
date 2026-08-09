@@ -122,6 +122,57 @@ public sealed class ChartInterop : IAsyncDisposable
         await module.InvokeVoidAsync("setIconMarkersPrimitive", chartId, anchorSeriesId, key, wire);
     }
 
+    public async ValueTask EnableDrawingAsync<T>(string chartId, string anchorSeriesId, DotNetObjectReference<T> dotnetRef)
+        where T : class
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("enableDrawing", chartId, anchorSeriesId, dotnetRef);
+    }
+
+    public async ValueTask DisableDrawingAsync(string chartId)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("disableDrawing", chartId);
+    }
+
+    public async ValueTask SetActiveToolAsync(string chartId, DrawingTool tool, DrawingStyle? style)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("setActiveTool", chartId, tool.ToToolId(), style);
+    }
+
+    public async ValueTask ClearActiveToolAsync(string chartId)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("clearActiveTool", chartId);
+    }
+
+    public async ValueTask DeleteSelectedDrawingAsync(string chartId)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("deleteSelectedDrawing", chartId);
+    }
+
+    public async ValueTask ClearDrawingsAsync(string chartId)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("clearDrawings", chartId);
+    }
+
+    public async ValueTask<IReadOnlyList<Drawing>> GetDrawingsAsync(string chartId)
+    {
+        if (module is null) return [];
+        var wire = await module.InvokeAsync<DrawingWire[]>("getDrawings", chartId);
+        return [.. wire.Select(DrawingWireMapping.FromWire)];
+    }
+
+    public async ValueTask LoadDrawingsAsync(string chartId, IEnumerable<Drawing> drawings)
+    {
+        if (module is null) return;
+        var wire = drawings.Select(DrawingWireMapping.ToWire).ToArray();
+        await module.InvokeVoidAsync("loadDrawings", chartId, wire);
+    }
+
     public async ValueTask RemoveSeriesAsync(string chartId, string seriesId)
     {
         if (module is null) return;
