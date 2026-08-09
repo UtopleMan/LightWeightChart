@@ -82,6 +82,7 @@
             Saved: <strong>@(_saved?.Count ?? 0)</strong>
         </div>
         <div class="readout" data-testid="drawing-event">Last drawing event: @_lastDrawingEvent</div>
+        <div class="readout" data-testid="saved-summary">Saved summary: @_savedSummary</div>
     </div>
 </section>
 
@@ -317,6 +318,7 @@
     private DrawingTool? _activeTool;
     private int _drawingCount;
     private string _lastDrawingEvent = "—";
+    private string _savedSummary = "—";
     private IReadOnlyList<Drawing>? _saved;
 
     private async Task ToggleDrawingAsync()
@@ -378,6 +380,7 @@
     {
         if (_chart is null) return;
         _saved = await _chart.GetDrawingsAsync();
+        _savedSummary = string.Join(" | ", _saved.Select(d => $"{d.Tool}({d.Anchors.Count})={d.Text ?? "-"}"));
         _lastAction = $"Saved {_saved.Count} drawings";
     }
 
@@ -394,18 +397,36 @@
     {
         if (_chart is null) return;
         await EnsureDrawingEnabledAsync();
+        double avg = Math.Round(_bars.Average(b => b.Close), 2);
         var samples = new List<Drawing>
         {
             new(DrawingTool.TrendLine,
-                [new(_bars[30].Time, _bars[30].Low), new(_bars[70].Time, _bars[70].High)],
+                [new(_bars[20].Time, _bars[20].Low), new(_bars[60].Time, _bars[60].High)],
                 new DrawingStyle(LineColor: "#22c55e", LineWidth: 2)),
             new(DrawingTool.Rectangle,
-                [new(_bars[90].Time, _bars.Skip(90).Take(30).Max(b => b.High)),
-                 new(_bars[120].Time, _bars.Skip(90).Take(30).Min(b => b.Low))],
+                [new(_bars[70].Time, _bars.Skip(70).Take(25).Max(b => b.High)),
+                 new(_bars[95].Time, _bars.Skip(70).Take(25).Min(b => b.Low))],
                 new DrawingStyle(LineColor: "#f59e0b", FillColor: "rgba(245,158,11,0.15)")),
             new(DrawingTool.HorizontalLine,
-                [new(_bars[0].Time, Math.Round(_bars.Average(b => b.Close), 2))],
+                [new(_bars[0].Time, avg)],
                 new DrawingStyle(LineColor: "#f97316", LineWidth: 2)),
+            new(DrawingTool.TextAnnotation,
+                [new(_bars[40].Time, _bars[40].High + 4)],
+                new DrawingStyle(LabelColor: "#e879f9"),
+                Text: "RoundTrip"),
+            new(DrawingTool.Callout,
+                [new(_bars[110].Time, _bars[110].Low - 4), new(_bars[125].Time, _bars[125].Low - 10)],
+                new DrawingStyle(LineColor: "#38bdf8"),
+                Text: "Callout note"),
+            new(DrawingTool.GannBox,
+                [new(_bars[130].Time, _bars[130].Low), new(_bars[160].Time, _bars[160].High)],
+                new DrawingStyle(LineColor: "#a78bfa")),
+            new(DrawingTool.AndrewsPitchfork,
+                [new(_bars[100].Time, _bars[100].Low), new(_bars[115].Time, _bars[115].High), new(_bars[130].Time, _bars[130].Low)],
+                new DrawingStyle(LineColor: "#f472b6")),
+            new(DrawingTool.ParallelChannel,
+                [new(_bars[10].Time, _bars[10].Low), new(_bars[50].Time, _bars[50].High), new(_bars[50].Time, _bars[50].Low)],
+                new DrawingStyle(LineColor: "#2dd4bf")),
         };
         await _chart.LoadDrawingsAsync(samples);
         _drawingCount = samples.Count;

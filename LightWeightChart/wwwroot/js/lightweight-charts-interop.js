@@ -21447,6 +21447,10 @@ const managers = /* @__PURE__ */ new Map();
 function forwardEvent(state, ev) {
   if (ev.drawing && ev.drawing.id === PREVIEW_ID) return;
   const serialized = ev.drawing && typeof ev.drawing.toJSON === "function" ? ev.drawing.toJSON() : null;
+  if (serialized) {
+    const text = getDrawingText(ev.drawing);
+    if (text != null) serialized.text = text;
+  }
   const drawingId = ev.drawingId ?? (ev.drawing ? ev.drawing.id : null);
   if (drawingId === PREVIEW_ID) return;
   try {
@@ -21457,6 +21461,33 @@ function forwardEvent(state, ev) {
     });
   } catch (e2) {
     console.error("drawing event dispatch failed", e2);
+  }
+}
+function getDrawingText(d2) {
+  if (!d2) return null;
+  if (typeof d2.getRows === "function") return d2.getRows().map((r2) => r2.join("	")).join("\n");
+  if (typeof d2.getText === "function") return d2.getText();
+  if (typeof d2.getLabel === "function") return d2.getLabel();
+  if (typeof d2.getNote === "function") return d2.getNote();
+  return null;
+}
+function setDrawingText(d2, text) {
+  if (!d2 || text == null) return;
+  if (typeof d2.setRows === "function") {
+    d2.setRows(String(text).split("\n").map((l2) => l2.split("	")));
+    return;
+  }
+  if (typeof d2.setText === "function") {
+    d2.setText(text);
+    return;
+  }
+  if (typeof d2.setLabel === "function") {
+    d2.setLabel(text);
+    return;
+  }
+  if (typeof d2.setNote === "function") {
+    d2.setNote(text);
+    return;
   }
 }
 function anchorFromEvent(state, event) {
@@ -21618,7 +21649,12 @@ function clearDrawings(guid) {
 function getDrawings(guid) {
   const state = managers.get(guid);
   if (!state) return [];
-  return state.manager.exportDrawings().filter((d2) => d2.id !== PREVIEW_ID);
+  return state.manager.getAllDrawings().filter((d2) => d2.id !== PREVIEW_ID).map((d2) => {
+    const json = d2.toJSON();
+    const text = getDrawingText(d2);
+    if (text != null) json.text = text;
+    return json;
+  });
 }
 function loadDrawings(guid, serialized) {
   const state = managers.get(guid);
@@ -21626,7 +21662,19 @@ function loadDrawings(guid, serialized) {
   removePreview(state);
   state.manager.clearAll();
   const registry = getToolRegistry();
-  state.manager.importDrawings(serialized || [], (type, data) => registry.createDrawing(type, data.id, data.anchors, pruneNull(data.style), pruneNull(data.options)));
+  const list = (serialized || []).map((d2) => d2 && d2.id ? d2 : { ...d2, id: `d-load-${++state.idCounter}` });
+  state.manager.importDrawings(list, (type, data) => {
+    try {
+      const style = pruneNull(data.style) ?? void 0;
+      const options = pruneNull(data.options) ?? void 0;
+      const drawing = registry.createDrawing(type, data.id, data.anchors, style, options);
+      if (drawing && data.text != null) setDrawingText(drawing, data.text);
+      return drawing;
+    } catch (e2) {
+      console.error("createDrawing failed for", type, e2);
+      return null;
+    }
+  });
   nudge(state);
 }
 _onDispose(disableDrawing);

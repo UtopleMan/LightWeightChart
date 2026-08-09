@@ -8,7 +8,8 @@ internal sealed record DrawingWire(
     string Type,
     DrawingAnchorWire[] Anchors,
     DrawingStyleWire? Style,
-    DrawingOptionsWire? Options);
+    DrawingOptionsWire? Options,
+    string? Text);
 
 internal sealed record DrawingAnchorWire(double Time, double Price);
 
@@ -51,7 +52,8 @@ internal static class DrawingWireMapping
             drawing.Options.Locked,
             drawing.Options.ZIndex,
             drawing.Options.ExtendLeft,
-            drawing.Options.ExtendRight));
+            drawing.Options.ExtendRight),
+        drawing.Text);
 
     public static Drawing FromWire(DrawingWire wire) => new(
         DrawingToolExtensions.FromToolId(wire.Type),
@@ -72,5 +74,6 @@ internal static class DrawingWireMapping
             wire.Options.ZIndex,
             wire.Options.ExtendLeft,
             wire.Options.ExtendRight),
-        wire.Id);
+        wire.Id,
+        wire.Text);
 }

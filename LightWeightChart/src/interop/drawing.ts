@@ -24,6 +24,10 @@ function forwardEvent(state: any, ev: any): void {
     // them to C#.
     if (ev.drawing && ev.drawing.id === PREVIEW_ID) return;
     const serialized = ev.drawing && typeof ev.drawing.toJSON === 'function' ? ev.drawing.toJSON() : null;
+    if (serialized) {
+        const text = getDrawingText(ev.drawing);
+        if (text != null) serialized.text = text;
+    }
     const drawingId = ev.drawingId ?? (ev.drawing ? ev.drawing.id : null);
     if (drawingId === PREVIEW_ID) return;
     try {
@@ -35,6 +39,26 @@ function forwardEvent(state: any, ev: any): void {
     } catch (e) {
         console.error('drawing event dispatch failed', e);
     }
+}
+
+// Text-bearing tools keep their text inside the drawing instance, not in the
+// library's SerializedDrawing. Duck-type the accessor so any text tool round-trips
+// (getText / getLabel / getNote, and getRows for Table) without hard-coding types.
+function getDrawingText(d: any): string | null {
+    if (!d) return null;
+    if (typeof d.getRows === 'function') return d.getRows().map((r: any[]) => r.join('\t')).join('\n');
+    if (typeof d.getText === 'function') return d.getText();
+    if (typeof d.getLabel === 'function') return d.getLabel();
+    if (typeof d.getNote === 'function') return d.getNote();
+    return null;
+}
+
+function setDrawingText(d: any, text: any): void {
+    if (!d || text == null) return;
+    if (typeof d.setRows === 'function') { d.setRows(String(text).split('\n').map((l: string) => l.split('\t'))); return; }
+    if (typeof d.setText === 'function') { d.setText(text); return; }
+    if (typeof d.setLabel === 'function') { d.setLabel(text); return; }
+    if (typeof d.setNote === 'function') { d.setNote(text); return; }
 }
 
 function anchorFromEvent(state: any, event: MouseEvent): any {
@@ -202,7 +226,14 @@ export function clearDrawings(guid: string): void {
 export function getDrawings(guid: string): any[] {
     const state = managers.get(guid);
     if (!state) return [];
-    return state.manager.exportDrawings().filter((d: any) => d.id !== PREVIEW_ID);
+    return state.manager.getAllDrawings()
+        .filter((d: any) => d.id !== PREVIEW_ID)
+        .map((d: any) => {
+            const json = d.toJSON();
+            const text = getDrawingText(d);
+            if (text != null) json.text = text;
+            return json;
+        });
 }
 
 export function loadDrawings(guid: string, serialized: any[]): void {
@@ -211,8 +242,24 @@ export function loadDrawings(guid: string, serialized: any[]): void {
     removePreview(state);
     state.manager.clearAll();
     const registry = getToolRegistry();
-    state.manager.importDrawings(serialized || [], (type: string, data: any) =>
-        registry.createDrawing(type, data.id, data.anchors, pruneNull(data.style), pruneNull(data.options)));
+    // The manager keys drawings by id and rejects duplicates — data-driven
+    // drawings often omit ids, so assign a unique one when missing.
+    const list = (serialized || []).map((d: any) => (d && d.id) ? d : { ...d, id: `d-load-${++state.idCounter}` });
+    state.manager.importDrawings(list, (type: string, data: any) => {
+        try {
+            // Pass undefined (not null) for absent style/options so the tool
+            // constructors' parameter defaults apply — several destructure options
+            // and throw on an explicit null.
+            const style = pruneNull(data.style) ?? undefined;
+            const options = pruneNull(data.options) ?? undefined;
+            const drawing = registry.createDrawing(type, data.id, data.anchors, style, options);
+            if (drawing && data.text != null) setDrawingText(drawing, data.text);
+            return drawing;
+        } catch (e) {
+            console.error('createDrawing failed for', type, e);
+            return null;
+        }
+    });
     nudge(state);
 }
 

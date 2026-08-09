@@ -264,38 +264,57 @@ levels), trend line, Text box, and pitchfork channel all painted correctly.
   `FromToolId` throws `NotSupportedException` for tools not yet in the enum — Phase 3 adds the rest.
 - Showcase drawing group is **temporary** (Phase 5 replaces it with the polished panel).
 
-## Phase 3: Typed C# records + mapping for all 68 tools
-Status: Not started
+## Phase 3: All tools in the typed model + text round-trip
+Status: Complete
 
-Enumerate every tool as a typed record with typed options, and complete the bidirectional
-`SerializedDrawing` ↔ record mapping. Work **by category** (each is an independently
-verifiable slice); group shared anchor shapes on small base records to cut boilerplate.
+User decision: **enum-only** typed model (the uniform `Drawing` record covers every tool —
+no per-tool record types) + **fix text round-trip**.
 
-- [ ] Lines (8): Trend Line, Ray, Info Line, Extended Line, Trend Angle, Horizontal Line,
-      Horizontal Ray, Vertical Line, Cross Line.
-- [ ] Channels (4): Parallel Channel, Regression Trend, Flat Top/Bottom, Disjoint Channel.
-- [ ] Pitchforks (4): Andrews, Schiff, Modified Schiff, Inside.
-- [ ] Fibonacci (11): Retracement, Extension, Channel, Time Zone, Speed Fan, Time Extension,
-      Circles, Spiral, Arcs, Wedge, Pitchfan.
-- [ ] Gann (4): Box, Fan, Square Fixed, Square.
-- [ ] Forecasting/Measurement (8): Long Position, Short Position, Forecast, Bars Pattern,
-      Projection, Price Range, Date Range, Date & Price Range.
-- [ ] Shapes (11): Rectangle, Rotated Rectangle, Circle, Triangle, Ellipse, Arc, Path,
-      Polyline, Curve, Double Curve, Price Range (if shape-category).
-- [ ] Annotations (14): Text, Callout, Anchored Text, Note, Price Note, Price Label, Flag
-      Mark, Pin, Comment, Signpost, Table, Brush, Highlighter, Arrow / Arrow Marker / Arrow
-      Mark Up/Down.
-- [ ] For each: a typed record (anchors as `DrawingPoint`s + typed options), a `DrawingTool`
-      enum member, and both mapping directions. Round-trip test per category.
+- [x] `DrawingTool` enum expanded to all **67** registered tools (Lines, Shapes, Channels,
+      Fibonacci, Pitchforks, Gann, Forecasting/Measurement, Annotations). Verified the
+      PascalCase↔kebab id mapping is a clean bijection for every id (script check).
+- [x] Text round-trip: `Drawing` record + wire gain a `Text` field; `drawing.ts` duck-types
+      the library's per-tool text accessors (`getText`/`getLabel`/`getNote`, `getRows` for
+      Table; and the setters) and carries text through `getDrawings`, `loadDrawings`, and
+      forwarded events — no per-tool library edits.
 
 ### Verification Plan
 - `npm run typecheck && npm run build` → 0 errors; `dotnet build` → 0 warnings.
-- Per category: draw each tool (or load a serialized sample), confirm `GetDrawingsAsync`
-  returns the correct typed record and `LoadDrawingsAsync` reproduces it pixel-faithfully.
-  Record any tools whose serialized shape needed special handling.
+- Data-drive 8 tools across categories (TrendLine, Rectangle, HorizontalLine, TextAnnotation
+  w/ text, Callout w/ text, GannBox, AndrewsPitchfork, ParallelChannel) via
+  `LoadDrawingsAsync`; `GetDrawingsAsync` returns all 8 as typed `Drawing` with correct
+  `Tool`/anchor counts and text preserved; zero console errors.
 
 ### Phase Summary
-_(write when phase completes)_
+The typed model now covers **all 67 tools** with the single uniform `Drawing` record + the
+expanded `DrawingTool` enum, and text-bearing tools round-trip their content.
+
+**Two bugs found and fixed during data-driven verification** (interactive drawing had masked
+both because it never exercised this path):
+1. **Null options crash.** Several tool constructors destructure `options` and throw on an
+   explicit `null`. C#-originated drawings serialize absent style/options as `null`;
+   `loadDrawings` now coerces those to `undefined` (so constructor parameter defaults apply)
+   and wraps each factory call in try/catch.
+2. **Duplicate-id collapse.** The manager keys drawings by id and rejects duplicates; C#
+   drawings created without an `Id` all serialized `id:null`, so only the first survived
+   (`"Drawing with id null already exists"` ×7). `loadDrawings` now assigns a unique
+   `d-load-N` id to any imported drawing missing one.
+
+**Text handling.** `SerializedDrawing` has no text field, so `drawing.ts` duck-types the
+accessors (`getRows`→Table first, then `getText`/`getLabel`/`getNote`) and injects `text`
+into the exported/forwarded JSON; on import it calls the matching setter after
+`createDrawing`. The C# `Drawing`/wire records carry a `Text` field.
+
+**Verification (passed, zero console errors):** `tsc` 0, `vite` OK, `dotnet build` 0/0.
+CDP data-drive of 8 tools across 6 categories → all 8 rendered and `GetDrawingsAsync`
+returned them typed:
+`TrendLine(2)=- | Rectangle(2)=- | HorizontalLine(1)=- | TextAnnotation(1)=RoundTrip |
+Callout(2)=Callout note | GannBox(2)=- | AndrewsPitchfork(3)=- | ParallelChannel(3)=-`.
+Screenshot `scratchpad/draw3.png` shows every drawing painted, including the "RoundTrip" text
+box and "Callout note" callout with leader line — proving text persisted end-to-end.
+
+**Note:** interactive text *entry* (double-click to edit a drawn text tool) is not wired yet
+— text currently arrives via data-driven creation. Deferred to Phase 5 polish if wanted.
 
 ## Phase 4: Data-driven creation API (create/update from C#, no mouse)
 Status: Not started

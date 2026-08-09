@@ -32,7 +32,10 @@ public record Drawing(
     IReadOnlyList<DrawingAnchor> Anchors,
     DrawingStyle? Style = null,
     DrawingOptions? Options = null,
-    string? Id = null);
+    string? Id = null,
+    // Text content for text-bearing tools (Text/Callout/Note/Pin/Table/...). The
+    // library's SerializedDrawing omits text, so the interop carries it alongside.
+    string? Text = null);
 
 public record DrawingChangedEvent(string EventType, string? DrawingId, Drawing? Drawing);
 
@@ -46,22 +49,93 @@ public static class DrawingEventTypes
     public const string Cleared = "drawing:cleared";
 }
 
-// Phase 2 representative subset spanning anchor arities (1/2/3). Phase 3 adds the
-// remaining tools; every member's kebab-case tool id is derived mechanically from
-// its PascalCase name (TrendLine -> "trend-line"), matching the library registry.
+// Every drawing tool the library registers. Each member's kebab-case tool id is
+// derived mechanically from its PascalCase name (TrendLine -> "trend-line"),
+// matching the registry (verified as a clean bijection for all ids).
 public enum DrawingTool
 {
+    // Lines
     TrendLine,
     HorizontalLine,
     VerticalLine,
     Ray,
+    Arrow,
+    ExtendedLine,
+    CrossLine,
+    InfoLine,
+    TrendAngle,
+    HorizontalRay,
+
+    // Shapes
     Rectangle,
     Circle,
+    Triangle,
+    PriceRange,
+    Ellipse,
+    Arc,
+    RotatedRectangle,
+    Path,
+    Polyline,
+    Curve,
+    DoubleCurve,
+
+    // Channels
+    ParallelChannel,
+    RegressionTrend,
+    FlatTopBottom,
+    DisjointChannel,
+
+    // Fibonacci
     FibRetracement,
+    FibExtension,
+    FibChannel,
+    FibTimeZone,
+    FibSpeedFan,
+    FibTimeExtension,
+    FibCircles,
+    FibSpiral,
+    FibArcs,
+    FibWedge,
+    Pitchfan,
+
+    // Pitchforks
+    AndrewsPitchfork,
+    SchiffPitchfork,
+    ModifiedSchiffPitchfork,
+    InsidePitchfork,
+
+    // Gann
+    GannBox,
+    GannFan,
+    GannSquareFixed,
+    GannSquare,
+
+    // Forecasting / measurement
+    LongPosition,
+    ShortPosition,
+    DateRange,
+    DatePriceRange,
+    Projection,
+    Forecast,
+    BarsPattern,
+
+    // Annotations
     TextAnnotation,
     Callout,
-    ParallelChannel,
-    SchiffPitchfork,
+    Brush,
+    Highlighter,
+    ArrowMarker,
+    ArrowMarkUp,
+    ArrowMarkDown,
+    AnchoredText,
+    Note,
+    PriceNote,
+    PriceLabel,
+    FlagMark,
+    Pin,
+    Comment,
+    Signpost,
+    Table,
 }
 
 public static class DrawingToolExtensions
