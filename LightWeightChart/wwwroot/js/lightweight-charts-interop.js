@@ -21656,25 +21656,59 @@ function getDrawings(guid) {
     return json;
   });
 }
+function createFromWire(state, data) {
+  const id = data && data.id ? data.id : `d-${++state.idCounter}`;
+  const style = pruneNull(data.style) ?? void 0;
+  const options = pruneNull(data.options) ?? void 0;
+  const drawing = getToolRegistry().createDrawing(data.type, id, data.anchors, style, options);
+  if (drawing && data.text != null) setDrawingText(drawing, data.text);
+  return drawing;
+}
 function loadDrawings(guid, serialized) {
   const state = managers.get(guid);
   if (!state) return;
   removePreview(state);
   state.manager.clearAll();
-  const registry = getToolRegistry();
-  const list = (serialized || []).map((d2) => d2 && d2.id ? d2 : { ...d2, id: `d-load-${++state.idCounter}` });
-  state.manager.importDrawings(list, (type, data) => {
+  state.manager.importDrawings(serialized || [], (_type, data) => {
     try {
-      const style = pruneNull(data.style) ?? void 0;
-      const options = pruneNull(data.options) ?? void 0;
-      const drawing = registry.createDrawing(type, data.id, data.anchors, style, options);
-      if (drawing && data.text != null) setDrawingText(drawing, data.text);
-      return drawing;
+      return createFromWire(state, data);
     } catch (e2) {
-      console.error("createDrawing failed for", type, e2);
+      console.error("createDrawing failed for", data && data.type, e2);
       return null;
     }
   });
+  nudge(state);
+}
+function addDrawing(guid, serialized) {
+  const state = managers.get(guid);
+  if (!state) return null;
+  try {
+    const drawing = createFromWire(state, serialized);
+    if (!drawing) return null;
+    state.manager.addDrawing(drawing);
+    nudge(state);
+    return drawing.id;
+  } catch (e2) {
+    console.error("addDrawing failed for", serialized && serialized.type, e2);
+    return null;
+  }
+}
+function updateDrawing(guid, id, serialized) {
+  const state = managers.get(guid);
+  if (!state || !id) return;
+  if (state.manager.getDrawing(id)) state.manager.removeDrawing(id);
+  try {
+    const drawing = createFromWire(state, { ...serialized, id });
+    if (drawing) state.manager.addDrawing(drawing);
+    nudge(state);
+  } catch (e2) {
+    console.error("updateDrawing failed for", serialized && serialized.type, e2);
+  }
+}
+function removeDrawing(guid, id) {
+  const state = managers.get(guid);
+  if (!state) return;
+  state.manager.removeDrawing(id);
   nudge(state);
 }
 _onDispose(disableDrawing);
@@ -21684,6 +21718,7 @@ export {
   _liveChartCount,
   _liveSubscriptionCount,
   _onDispose,
+  addDrawing,
   addPriceLine,
   addSeries,
   applyChartOptions,
@@ -21702,6 +21737,7 @@ export {
   loadDrawings,
   pinPriceScale,
   pruneNull,
+  removeDrawing,
   removePriceLine,
   removeSeries,
   setActiveTool,
@@ -21714,5 +21750,6 @@ export {
   subscribe,
   takeScreenshot,
   unsubscribe,
+  updateDrawing,
   updateSeries
 };

@@ -236,30 +236,67 @@ export function getDrawings(guid: string): any[] {
         });
 }
 
+// Build a drawing instance from a serialized wire object. Ensures a unique id
+// (the manager rejects null/duplicate ids) and passes undefined for absent
+// style/options so the tool constructors' parameter defaults apply (several
+// destructure options and throw on an explicit null).
+function createFromWire(state: any, data: any): any {
+    const id = (data && data.id) ? data.id : `d-${++state.idCounter}`;
+    const style = pruneNull(data.style) ?? undefined;
+    const options = pruneNull(data.options) ?? undefined;
+    const drawing = getToolRegistry().createDrawing(data.type, id, data.anchors, style, options);
+    if (drawing && data.text != null) setDrawingText(drawing, data.text);
+    return drawing;
+}
+
 export function loadDrawings(guid: string, serialized: any[]): void {
     const state = managers.get(guid);
     if (!state) return;
     removePreview(state);
     state.manager.clearAll();
-    const registry = getToolRegistry();
-    // The manager keys drawings by id and rejects duplicates — data-driven
-    // drawings often omit ids, so assign a unique one when missing.
-    const list = (serialized || []).map((d: any) => (d && d.id) ? d : { ...d, id: `d-load-${++state.idCounter}` });
-    state.manager.importDrawings(list, (type: string, data: any) => {
+    state.manager.importDrawings(serialized || [], (_type: string, data: any) => {
         try {
-            // Pass undefined (not null) for absent style/options so the tool
-            // constructors' parameter defaults apply — several destructure options
-            // and throw on an explicit null.
-            const style = pruneNull(data.style) ?? undefined;
-            const options = pruneNull(data.options) ?? undefined;
-            const drawing = registry.createDrawing(type, data.id, data.anchors, style, options);
-            if (drawing && data.text != null) setDrawingText(drawing, data.text);
-            return drawing;
+            return createFromWire(state, data);
         } catch (e) {
-            console.error('createDrawing failed for', type, e);
+            console.error('createDrawing failed for', data && data.type, e);
             return null;
         }
     });
+    nudge(state);
+}
+
+export function addDrawing(guid: string, serialized: any): string | null {
+    const state = managers.get(guid);
+    if (!state) return null;
+    try {
+        const drawing = createFromWire(state, serialized);
+        if (!drawing) return null;
+        state.manager.addDrawing(drawing);
+        nudge(state);
+        return drawing.id;
+    } catch (e) {
+        console.error('addDrawing failed for', serialized && serialized.type, e);
+        return null;
+    }
+}
+
+export function updateDrawing(guid: string, id: string, serialized: any): void {
+    const state = managers.get(guid);
+    if (!state || !id) return;
+    if (state.manager.getDrawing(id)) state.manager.removeDrawing(id);
+    try {
+        const drawing = createFromWire(state, { ...serialized, id });
+        if (drawing) state.manager.addDrawing(drawing);
+        nudge(state);
+    } catch (e) {
+        console.error('updateDrawing failed for', serialized && serialized.type, e);
+    }
+}
+
+export function removeDrawing(guid: string, id: string): void {
+    const state = managers.get(guid);
+    if (!state) return;
+    state.manager.removeDrawing(id);
     nudge(state);
 }
 

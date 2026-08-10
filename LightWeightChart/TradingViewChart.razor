@@ -145,6 +145,18 @@
     public ValueTask LoadDrawingsAsync(IEnumerable<Drawing> drawings) =>
         _interop?.LoadDrawingsAsync(_chartId, drawings) ?? ValueTask.CompletedTask;
 
+    public ValueTask<string?> AddDrawingAsync(Drawing drawing) =>
+        _interop?.AddDrawingAsync(_chartId, drawing) ?? ValueTask.FromResult<string?>(null);
+
+    public ValueTask AddDrawingsAsync(IEnumerable<Drawing> drawings) =>
+        _interop?.AddDrawingsAsync(_chartId, drawings) ?? ValueTask.CompletedTask;
+
+    public ValueTask UpdateDrawingAsync(Drawing drawing) =>
+        _interop?.UpdateDrawingAsync(_chartId, drawing) ?? ValueTask.CompletedTask;
+
+    public ValueTask RemoveDrawingAsync(string drawingId) =>
+        _interop?.RemoveDrawingAsync(_chartId, drawingId) ?? ValueTask.CompletedTask;
+
     public ValueTask RemovePriceLineAsync(SeriesHandle handle, string lineId) =>
         _interop?.RemovePriceLineAsync(handle.ChartId, handle.SeriesId, lineId)
             ?? ValueTask.CompletedTask;

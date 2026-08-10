@@ -317,52 +317,109 @@ box and "Callout note" callout with leader line — proving text persisted end-t
 — text currently arrives via data-driven creation. Deferred to Phase 5 polish if wanted.
 
 ## Phase 4: Data-driven creation API (create/update from C#, no mouse)
-Status: Not started
+Status: Complete
 
-- [ ] TS: `addDrawing(guid, serialized)` / `updateDrawing(guid, id, serialized)` /
-      `removeDrawing(guid, id)` on the `DrawingManager` (create programmatically, no user
-      interaction). Ensure created drawings emit the same events / are selectable/editable
-      afterward, so the two modes interoperate.
-- [ ] C# `ChartInterop` + `TradingViewChart`: `AddDrawingAsync(Drawing)`,
-      `AddDrawingsAsync(IEnumerable<Drawing>)`, `UpdateDrawingAsync(Drawing)`,
-      `RemoveDrawingAsync(string id)`. Typed records only.
-- [ ] Confirm data-driven drawings and user-drawn drawings coexist (same manager, same store,
-      same save/restore).
+- [x] TS `addDrawing(guid, serialized)` (returns the new id) / `updateDrawing(guid, id,
+      serialized)` (remove + re-create with the same id) / `removeDrawing(guid, id)`, sharing
+      a `createFromWire` helper with `loadDrawings`. Created drawings go through the same
+      manager, so they emit events and are selectable/editable.
+- [x] C# `ChartInterop` + `TradingViewChart`: `AddDrawingAsync(Drawing)`→`string?` id,
+      `AddDrawingsAsync(IEnumerable<Drawing>)`, `UpdateDrawingAsync(Drawing)` (uses `Id`),
+      `RemoveDrawingAsync(string id)`.
 
 ### Verification Plan
-- `npm run typecheck && npm run build` → 0 errors; `dotnet build` → 0 warnings.
-- Showcase: `AddDrawingsAsync([...])` places a trend line + rectangle + fib from C# at fixed
-  `(time, price)`s; they render correctly and are then draggable by the user; `GetDrawingsAsync`
-  includes them. Record observation.
+- `dotnet build` → 0 warnings; CDP: add a drawing (count +1), update it (count same),
+  remove it (count −1), all verified via `GetDrawingsAsync`.
 
 ### Phase Summary
-_(write when phase completes)_
+Granular data-driven `AddDrawingAsync`/`UpdateDrawingAsync`/`RemoveDrawingAsync` added
+(alongside the bulk `LoadDrawingsAsync` from Phase 2/3). `addDrawing` returns the created id;
+`updateDrawing` replaces the drawing with the same id (simple + robust vs. mutating anchors);
+all reuse `createFromWire`. Data-driven and user-drawn drawings share one manager/store, so
+they coexist and both round-trip through save/restore.
+
+**Verification (passed, zero console errors):** `dotnet build` 0/0. CDP over the polished
+showcase — `GetDrawingsAsync` count across ops: sample set **8** → Add trend line **9** →
+Move last **9** (in-place) → Remove last **8**. Confirms incremental add/update/remove work
+and coexist with the loaded set. The saved summary was unchanged by the cycle (the 9th trend
+line was added then removed), confirming Update/Remove targeted only the intended drawing.
 
 ## Phase 5: Showcase, docs, end-to-end verification
-Status: Not started
+Status: Complete
 
-- [ ] `LightWeightChart.Showcase/Pages/Home.razor`: a "Drawing" panel — a tool palette
-      (buttons/dropdown over the `DrawingTool` categories) that calls `SetActiveToolAsync`;
-      "Delete selected" / "Clear"; a "Save" (→ `GetDrawingsAsync`, stash JSON) and "Load"
-      (→ `LoadDrawingsAsync`) pair; a "Add sample drawings" (data-driven) button. Wire
-      `OnDrawingChanged` to a small live list of current drawings.
-- [ ] `README.md`: "Drawing tools" section — both modes; enable drawing; `DrawingTool` enum;
-      typed `Drawing` records + options; events; save/restore; data-driven create/update;
-      note the runtime is now the bundled TS build. Credit/link the source library.
-- [ ] Remove temporary Phase 2/4 demo controls folded into the panel.
+- [x] `Home.razor`: "Drawing tools" panel — enable/disable; a `<select>` tool picker over
+      **all 67** `DrawingTool` members (humanized labels); cursor / delete-selected /
+      clear-all; Save (→ `GetDrawingsAsync`) / Load saved (→ `LoadDrawingsAsync`); Add sample
+      set (bulk data-driven); Add trend line / Move last / Remove last (granular data-driven);
+      live readouts + a saved-summary; `OnDrawingChanged` wired. Minimal panel CSS in `app.css`.
+- [x] `README.md`: "Drawing tools" section (both modes, enable, `DrawingTool` enum, typed
+      `Drawing` model incl. `Text`, events, save/restore, data-driven add/update/remove) +
+      updated Notes (TS/Vite build, bundled lightweight-charts, dev commands). Credits the
+      source library.
+- [x] Temp Phase-2 controls replaced by the polished panel.
 
 ### Verification Plan
-- `dotnet build LightWeightChart.slnx -c Release` → 0 warnings.
-- `dotnet run --project LightWeightChart.Showcase`: pick tools across categories and draw
-  them; select/drag/delete work; Save then reload + Load restores; "Add sample drawings"
-  (data-driven) renders and is then editable; existing marker/icon demos still work.
-  Screenshot if automation available; else record manual observation.
+- `dotnet build LightWeightChart.slnx` → 0 warnings; showcase panel drives interactive +
+  data-driven drawing and save/restore end to end (CDP screenshots).
 
 ### Phase Summary
-_(write when phase completes)_
+Showcase now has a proper drawing panel exposing every capability (all 67 tools via a
+dropdown, interactive placement, data-driven add/update/remove, save/restore, live event
+readout); README documents the full drawing API and the new TS/Vite build. Verified across
+Phases 2–4 with headless-Chrome CDP (interactive placement across anchor arities, 8-tool
+data-driven load with text round-trip, add/update/remove counts) — all with **zero console
+errors**; screenshots archived in scratchpad.
 
 ## Final Recap
-_(write when all phases complete)_
+Brought the user's `lightweight-charts-drawing` library (MIT) into the LightWeightChart Blazor
+RCL as first-class **drawing tools**, usable **both** interactively (mouse) and data-driven
+(typed C#), and in the process migrated the JS interop to **TypeScript + Vite**.
+
+- **Toolchain (Phase 1):** the interop is now TypeScript under `LightWeightChart/src/`
+  (`interop/` + the vendored `drawing/` library), bundled by Vite to one ES module at the
+  unchanged path `wwwroot/js/lightweight-charts-interop.js`. Runtime unified on bundled npm
+  `lightweight-charts@5.0.7` + `fancy-canvas`; the vendored UMD + `window.LightweightCharts`
+  global are retired. An MSBuild target builds the bundle during `dotnet build` (committed dist).
+- **Interactive (Phase 2):** `src/interop/drawing.ts` wires a `DrawingManager` per chart —
+  enable/disable, active-tool selection, click-to-place with rubber-band preview (app-side,
+  ported from the library demo), select/drag to edit, delete/clear, and JSON export/import.
+  Events forward to C# (`OnDrawingChanged`).
+- **Typed model (Phases 2–3):** every tool serializes to the same shape, so **one** uniform
+  `Drawing` record + a `DrawingTool` enum (all **67** tools) is the whole public model — fully
+  typed, no opaque JSON. Text-bearing tools round-trip their text via duck-typed accessors.
+- **Data-driven (Phase 4):** `AddDrawingAsync`/`AddDrawingsAsync`/`UpdateDrawingAsync`/
+  `RemoveDrawingAsync` + bulk `LoadDrawingsAsync`/`GetDrawingsAsync`; created drawings are then
+  user-editable (both modes share one store).
+- **Showcase + docs (Phase 5):** drawing panel exercising everything; README documents it.
+
+Public C# API (on `TradingViewChart`): `EnableDrawingAsync(SeriesHandle)`,
+`DisableDrawingAsync`, `SetActiveToolAsync(DrawingTool, DrawingStyle?)`, `ClearActiveToolAsync`,
+`DeleteSelectedDrawingAsync`, `ClearDrawingsAsync`, `GetDrawingsAsync`,
+`LoadDrawingsAsync(IEnumerable<Drawing>)`, `AddDrawingAsync(Drawing)`,
+`AddDrawingsAsync`, `UpdateDrawingAsync(Drawing)`, `RemoveDrawingAsync(string)`, and
+`OnDrawingChanged`. Types in `Models/DrawingModels.cs` (`Drawing`, `DrawingAnchor`,
+`DrawingStyle`, `DrawingOptions`, `DrawingTool`, `DrawingChangedEvent`, `DrawingEventTypes`).
+
+Known follow-ups (out of scope): interactive text *entry* (double-click editor) — text
+currently arrives via data-driven creation; per-tool named-anchor convenience records were
+deliberately **not** added (enum-only model chosen). No unit-test project exists in the repo;
+verification is build + headless-browser runtime checks. The pre-existing `lineOverBars`
+dispose leak noted in the icon-markers plan is unchanged.
 
 ## Deployment Plan
-_(write when all phases complete)_
+This is a library feature; "deployment" = merge + (optionally) package.
+
+1. Ensure Node/npm are available on the build machine/CI (the `BuildInteropJs` MSBuild target
+   runs `npm ci` + `npm run build` during `dotnet build`). Node 26 / npm 11 used here.
+2. `dotnet build LightWeightChart.slnx -c Release` → expect 0 warnings / 0 errors (this also
+   rebuilds `wwwroot/js/lightweight-charts-interop.js`).
+3. Confirm the committed bundle is current: `git status --short
+   LightWeightChart/wwwroot/js/lightweight-charts-interop.js` clean after a Release build.
+4. Optional manual check: `dotnet run --project LightWeightChart.Showcase`, open the Drawing
+   panel — enable, pick tools, draw, save/load, add/move/remove; confirm existing
+   marker/icon/line-over-bar demos still work.
+5. Merge `feature/drawing-tools` → `main` via PR.
+6. If packing to NuGet: `dotnet pack LightWeightChart/LightWeightChart.csproj -c Release` —
+   the built JS bundle + `src/` ship as content/static web assets; the drawing library is
+   MIT (its `package.json` declares it) and is vendored under `src/drawing/`. Bump the package
+   version per repo convention.

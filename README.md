@@ -71,7 +71,70 @@ await _chart.SetIconMarkersPrimitiveAsync(_candles, "icons",
 await _chart.SetIconMarkersPrimitiveAsync(_candles, "icons", []);
 ```
 
+## Drawing tools
+
+Interactive and data-driven drawing tools (trend lines, Fibonacci, Gann, channels, pitchforks, shapes, annotations, and more - **67 tools**), from the [`lightweight-charts-drawing`](https://github.com/deepentropy/lightweight-charts-drawing) library vendored into the RCL under `src/drawing/` and wired to the chart. Works in **both** modes:
+
+- **User-drawn** - enable drawing, pick a tool, then click the chart to place anchors (with a rubber-band preview); select and drag a drawing's anchors to edit it.
+- **Data-driven** - create/update/remove drawings from C# with typed records; they render and are then editable by the user.
+
+Enable and drive it from the component:
+
+```csharp
+// Enable interactive drawing on a series (the anchor for coordinates)
+await _chart.EnableDrawingAsync(_candles);
+
+// Pick a tool (all 67 tools are DrawingTool enum members); click the chart to place it
+await _chart.SetActiveToolAsync(DrawingTool.TrendLine);
+await _chart.ClearActiveToolAsync();          // back to cursor/select
+
+await _chart.DeleteSelectedDrawingAsync();     // remove the selected drawing
+await _chart.ClearDrawingsAsync();             // remove all
+```
+
+Every tool serializes to the same typed shape, so **one** `Drawing` record covers all of them:
+
+```csharp
+public record Drawing(
+    DrawingTool Tool,
+    IReadOnlyList<DrawingAnchor> Anchors,   // DrawingAnchor(DateTimeOffset Time, double Price)
+    DrawingStyle? Style = null,             // LineColor, LineWidth, LineDash, FillColor, ...
+    DrawingOptions? Options = null,         // Visible, Locked, ExtendLeft/Right, ...
+    string? Id = null,
+    string? Text = null);                   // for text tools (Text/Callout/Note/Table/...)
+```
+
+Data-driven create/update/remove and save/restore:
+
+```csharp
+// Create from C# (rendered, then user-editable). AddDrawingAsync returns the new id.
+var id = await _chart.AddDrawingAsync(new Drawing(DrawingTool.TrendLine,
+    [new(bars[20].Time, bars[20].Low), new(bars[60].Time, bars[60].High)],
+    new DrawingStyle(LineColor: "#22c55e", LineWidth: 2)));
+
+await _chart.UpdateDrawingAsync(drawing with { Id = id });   // replace anchors/style/text
+await _chart.RemoveDrawingAsync(id);
+
+// Persist and restore (round-trips text too)
+IReadOnlyList<Drawing> saved = await _chart.GetDrawingsAsync();
+await _chart.LoadDrawingsAsync(saved);
+```
+
+Subscribe to changes (created / updated / removed / selected) via `OnDrawingChanged`:
+
+```razor
+<TradingViewChart @ref="_chart" OnDrawingChanged="OnDrawingChanged" />
+@code {
+    private Task OnDrawingChanged(DrawingChangedEvent e)
+    {
+        // e.EventType is a DrawingEventTypes constant; e.Drawing is the typed Drawing (or null)
+        return Task.CompletedTask;
+    }
+}
+```
+
 ## Notes
 
-- The interop module is `wwwroot/js/lightweight-charts-interop.js`; the bundle is `wwwroot/lib/lightweight-charts/lightweight-charts.standalone.production.js` (UMD/IIFE attaching to `window.LightweightCharts`).
+- The interop is authored in **TypeScript** under `LightWeightChart/src/` (`interop/` = the chart interop, `drawing/` = the vendored drawing library) and bundled by **Vite** into a single ES module at `wwwroot/js/lightweight-charts-interop.js`. `lightweight-charts` is bundled in (no separate UMD / `window` global). An MSBuild target runs the Vite build automatically during `dotnet build` (needs Node/npm; runs `npm ci` then `npm run build`), and the built bundle is committed.
+- To iterate on the interop directly: `cd LightWeightChart && npm install`, then `npm run build` (or `npm run dev` to watch) and `npm run typecheck`.
 

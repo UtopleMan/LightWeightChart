@@ -173,6 +173,33 @@ public sealed class ChartInterop : IAsyncDisposable
         await module.InvokeVoidAsync("loadDrawings", chartId, wire);
     }
 
+    public async ValueTask<string?> AddDrawingAsync(string chartId, Drawing drawing)
+    {
+        if (module is null) return null;
+        return await module.InvokeAsync<string?>("addDrawing", chartId, DrawingWireMapping.ToWire(drawing));
+    }
+
+    public async ValueTask AddDrawingsAsync(string chartId, IEnumerable<Drawing> drawings)
+    {
+        if (module is null) return;
+        foreach (var drawing in drawings)
+        {
+            await module.InvokeAsync<string?>("addDrawing", chartId, DrawingWireMapping.ToWire(drawing));
+        }
+    }
+
+    public async ValueTask UpdateDrawingAsync(string chartId, Drawing drawing)
+    {
+        if (module is null || drawing.Id is null) return;
+        await module.InvokeVoidAsync("updateDrawing", chartId, drawing.Id, DrawingWireMapping.ToWire(drawing));
+    }
+
+    public async ValueTask RemoveDrawingAsync(string chartId, string drawingId)
+    {
+        if (module is null) return;
+        await module.InvokeVoidAsync("removeDrawing", chartId, drawingId);
+    }
+
     public async ValueTask RemoveSeriesAsync(string chartId, string seriesId)
     {
         if (module is null) return;

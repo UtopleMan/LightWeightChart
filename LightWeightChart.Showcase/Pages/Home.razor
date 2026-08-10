@@ -61,21 +61,31 @@
         <button @onclick="ScreenshotAsync">Screenshot</button>
     </div>
 
-    <div class="group" data-testid="drawing-group">
-        <h3>Drawing tools <small>(interactive DrawingManager — Phase 2 test)</small></h3>
-        <button @onclick="ToggleDrawingAsync">@(_drawingOn ? "Disable" : "Enable") drawing</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.TrendLine)">Trend line</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.HorizontalLine)">Horizontal</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.Rectangle)">Rectangle</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.FibRetracement)">Fib</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.TextAnnotation)">Text</button>
-        <button @onclick="() => PickToolAsync(DrawingTool.SchiffPitchfork)">Pitchfork</button>
-        <button @onclick="CursorAsync">Cursor</button>
-        <button @onclick="DeleteSelectedAsync">Delete selected</button>
-        <button @onclick="ClearDrawingsAsync">Clear all</button>
-        <button @onclick="SaveDrawingsAsync">Save</button>
-        <button @onclick="LoadSavedAsync">Load saved</button>
-        <button @onclick="LoadSamplesAsync">Load samples (data-driven)</button>
+    <div class="group drawing-group" data-testid="drawing-group">
+        <h3>Drawing tools <small>(interactive + data-driven — all 67 tools)</small></h3>
+        <div class="drawing-row">
+            <button @onclick="ToggleDrawingAsync">@(_drawingOn ? "Disable" : "Enable") drawing</button>
+            <label>Tool
+                <select value="@(_activeTool?.ToString() ?? "")" @onchange="OnToolSelectAsync">
+                    <option value="">— cursor —</option>
+                    @foreach (var tool in Enum.GetValues<DrawingTool>())
+                    {
+                        <option value="@tool">@Humanize(tool.ToString())</option>
+                    }
+                </select>
+            </label>
+            <button @onclick="DeleteSelectedAsync">Delete selected</button>
+            <button @onclick="ClearDrawingsAsync">Clear all</button>
+        </div>
+        <div class="drawing-row">
+            <button @onclick="SaveDrawingsAsync">Save</button>
+            <button @onclick="LoadSavedAsync">Load saved</button>
+            <button @onclick="LoadSamplesAsync">Add sample set</button>
+            <button @onclick="AddOneAsync">Add trend line</button>
+            <button @onclick="UpdateLastAsync">Move last</button>
+            <button @onclick="RemoveLastAsync">Remove last</button>
+        </div>
+        <p class="hint">Enable, pick a tool, then click the chart to place anchors (2 clicks for a trend line, 3 for a pitchfork). Drag a selected drawing's anchors to edit; Delete/Backspace or the button removes it.</p>
         <div class="readout" data-testid="drawing-readout">
             Drawings: <strong>@_drawingCount</strong> ·
             Active tool: <strong>@(_activeTool?.ToString() ?? "cursor")</strong> ·
@@ -344,6 +354,8 @@
         await _chart.EnableDrawingAsync(_candles);
     }
 
+    private string? _lastAddedId;
+
     private async Task PickToolAsync(DrawingTool tool)
     {
         if (_chart is null) return;
@@ -351,6 +363,69 @@
         _activeTool = tool;
         await _chart.SetActiveToolAsync(tool);
         _lastAction = $"Active tool: {tool}";
+    }
+
+    private async Task OnToolSelectAsync(ChangeEventArgs e)
+    {
+        var value = e.Value?.ToString();
+        if (string.IsNullOrEmpty(value))
+        {
+            await CursorAsync();
+            return;
+        }
+        if (Enum.TryParse<DrawingTool>(value, out var tool))
+        {
+            await PickToolAsync(tool);
+        }
+    }
+
+    private async Task AddOneAsync()
+    {
+        if (_chart is null) return;
+        await EnsureDrawingEnabledAsync();
+        var a = Random.Shared.Next(10, 80);
+        var b = Math.Min(_bars.Count - 1, a + 30);
+        var drawing = new Drawing(DrawingTool.TrendLine,
+            [new(_bars[a].Time, _bars[a].Low), new(_bars[b].Time, _bars[b].High)],
+            new DrawingStyle(LineColor: "#38bdf8", LineWidth: 2));
+        _lastAddedId = await _chart.AddDrawingAsync(drawing);
+        _drawingCount++;
+        _lastAction = $"Added trend line (id {_lastAddedId})";
+    }
+
+    private async Task UpdateLastAsync()
+    {
+        if (_chart is null || _lastAddedId is null) return;
+        var a = Random.Shared.Next(10, 60);
+        var b = Math.Min(_bars.Count - 1, a + 40);
+        var drawing = new Drawing(DrawingTool.TrendLine,
+            [new(_bars[a].Time, _bars[a].High), new(_bars[b].Time, _bars[b].Low)],
+            new DrawingStyle(LineColor: "#f43f5e", LineWidth: 3),
+            Id: _lastAddedId);
+        await _chart.UpdateDrawingAsync(drawing);
+        _lastAction = $"Moved last drawing (id {_lastAddedId})";
+    }
+
+    private async Task RemoveLastAsync()
+    {
+        if (_chart is null || _lastAddedId is null) return;
+        await _chart.RemoveDrawingAsync(_lastAddedId);
+        _lastAction = $"Removed last drawing (id {_lastAddedId})";
+        _lastAddedId = null;
+    }
+
+    private static string Humanize(string pascal)
+    {
+        var builder = new System.Text.StringBuilder(pascal.Length + 6);
+        for (int i = 0; i < pascal.Length; i++)
+        {
+            if (i > 0 && char.IsUpper(pascal[i]))
+            {
+                builder.Append(' ');
+            }
+            builder.Append(pascal[i]);
+        }
+        return builder.ToString();
     }
 
     private async Task CursorAsync()
