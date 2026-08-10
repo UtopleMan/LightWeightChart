@@ -200,6 +200,25 @@ public sealed class ChartInterop : IAsyncDisposable
         await module.InvokeVoidAsync("removeDrawing", chartId, drawingId);
     }
 
+    public async ValueTask SetSessionHighlightsAsync(
+        string chartId, string anchorSeriesId, string key, IEnumerable<SessionHighlight> spans)
+    {
+        if (module is null) return;
+
+        var wire = spans
+            .OrderBy(s => s.From)
+            .Select(s => new
+            {
+                from = s.From.ToUnixTimeSeconds(),
+                to = s.To.ToUnixTimeSeconds(),
+                color = s.Color,
+                label = s.Label,
+                labelColor = s.LabelColor,
+            })
+            .ToArray();
+        await module.InvokeVoidAsync("setSessionHighlights", chartId, anchorSeriesId, key, wire);
+    }
+
     public async ValueTask RemoveSeriesAsync(string chartId, string seriesId)
     {
         if (module is null) return;

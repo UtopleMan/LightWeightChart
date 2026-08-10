@@ -68,6 +68,7 @@ public enum DrawingTool
 
     // Shapes
     Rectangle,
+    TimeRange,
     Circle,
     Triangle,
     PriceRange,

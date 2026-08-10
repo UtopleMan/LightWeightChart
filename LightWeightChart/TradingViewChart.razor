@@ -119,6 +119,10 @@
         _interop?.SetIconMarkersPrimitiveAsync(anchor.ChartId, anchor.SeriesId, key, markers)
             ?? ValueTask.CompletedTask;
 
+    public ValueTask SetSessionHighlightsAsync(SeriesHandle anchor, string key, IEnumerable<SessionHighlight> spans) =>
+        _interop?.SetSessionHighlightsAsync(anchor.ChartId, anchor.SeriesId, key, spans)
+            ?? ValueTask.CompletedTask;
+
     public ValueTask EnableDrawingAsync(SeriesHandle anchor) =>
         _interop is not null && _dotnetRef is not null
             ? _interop.EnableDrawingAsync(_chartId, anchor.SeriesId, _dotnetRef)

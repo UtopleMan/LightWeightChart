@@ -2,6 +2,10 @@
 export { Rectangle, type RectangleOptions } from './rectangle';
 export { RectanglePaneView } from './rectangle-pane-view';
 
+// Time Range (full-height session/time background band)
+export { TimeRange } from './time-range';
+export { TimeRangePaneView } from './time-range-pane-view';
+
 // Rotated Rectangle
 export { RotatedRectangle, type RotatedRectangleOptions } from './rotated-rectangle';
 export { RotatedRectanglePaneView } from './rotated-rectangle-pane-view';

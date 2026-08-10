@@ -4,3 +4,4 @@
 
 export * from './interop/interop';
 export * from './interop/drawing';
+export * from './interop/session-highlight';

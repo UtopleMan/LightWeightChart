@@ -55,6 +55,13 @@
     </div>
 
     <div class="group">
+        <h3>Session bands <small>(full-height background primitive)</small></h3>
+        <button @onclick="ShadeSessionsAsync">Shade sessions</button>
+        <button @onclick="ClearSessionsAsync">Clear sessions</button>
+        <small class="hint">Also available as an interactive "Time Range" tool in the Drawing tools picker.</small>
+    </div>
+
+    <div class="group">
         <h3>Chart</h3>
         <button @onclick="ToggleThemeAsync">Theme: @(_dark ? "Dark" : "Light")</button>
         <button @onclick="FitAsync">Fit content</button>
@@ -517,6 +524,28 @@
         else if (e.EventType == DrawingEventTypes.Cleared) _drawingCount = 0;
         StateHasChanged();
         return Task.CompletedTask;
+    }
+
+    private const string SessionsKey = "sessions";
+
+    private async Task ShadeSessionsAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        var bands = new List<SessionHighlight>
+        {
+            new(_bars[20].Time, _bars[30].Time, "rgba(96,165,250,0.14)", "Premarket", "#93c5fd"),
+            new(_bars[70].Time, _bars[80].Time, "rgba(245,158,11,0.12)", "News", "#fbbf24"),
+            new(_bars[130].Time, _bars[150].Time, "rgba(239,68,68,0.10)", "Halt", "#fca5a5"),
+        };
+        await _chart.SetSessionHighlightsAsync(_candles, SessionsKey, bands);
+        _lastAction = $"Shaded {bands.Count} session bands";
+    }
+
+    private async Task ClearSessionsAsync()
+    {
+        if (_chart is null || _candles is null) return;
+        await _chart.SetSessionHighlightsAsync(_candles, SessionsKey, []);
+        _lastAction = "Cleared session bands";
     }
 
     private Task OnCrosshair(CrosshairMoveEvent e)

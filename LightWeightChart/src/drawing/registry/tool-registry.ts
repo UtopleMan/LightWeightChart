@@ -13,6 +13,7 @@ import { TrendAngle } from '../tools/lines/trend-angle';
 import { HorizontalRay } from '../tools/lines/horizontal-ray';
 
 import { Rectangle } from '../tools/shapes/rectangle';
+import { TimeRange } from '../tools/shapes/time-range';
 import { Circle } from '../tools/shapes/circle';
 import { Triangle } from '../tools/shapes/triangle';
 import { PriceRange } from '../tools/shapes/price-range';
@@ -168,6 +169,13 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
     category: 'shape',
     requiredAnchors: 2,
     factory: (id, anchors, style, options) => new Rectangle(id, anchors, style, options),
+  },
+  {
+    type: 'time-range',
+    name: 'Time Range',
+    category: 'shape',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new TimeRange(id, anchors, style, options),
   },
   {
     type: 'circle',

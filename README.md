@@ -59,6 +59,16 @@ Two distinct mechanisms, both demonstrated in the showcase:
 
 3. **Icon markers** - `SetIconMarkersPrimitiveAsync(anchor, key, markers)`. A custom `ISeriesPrimitive` (`IconMarkerPrimitive`) that renders any [Font Awesome](https://fontawesome.com) glyph as a marker by its hex codepoint. FA Free **7.3.1** (Solid, Regular, Brands) is bundled in the RCL under `wwwroot/lib/fontawesome/`, so consumers need no setup - the interop injects the `@font-face` stylesheet and awaits `document.fonts.load` before the first draw. Each `IconMarker` has a time, a position (`MarkerPositions.AboveBar` / `BelowBar` / `InBar`), a color, an `IconHex` (e.g. `"f005"` for the star - any codepoint is accepted), an optional pixel `Size` (default 16), a `Variant` (`IconVariants.Solid` / `Regular` / `Brands`, default solid), and optional text drawn beside the glyph. Markers sharing a bar and position stack away from it. Anchor price is taken from the series data: OHLC bars use high/low/mid per position, single-value series use the point value.
 
+4. **Session highlights** - `SetSessionHighlightsAsync(anchor, key, spans)`. A custom `ISeriesPrimitive` (`SessionHighlightPrimitive`) that paints full-height background bands across time ranges *behind* the candles (`zOrder: 'bottom'`) - the TradingView premarket / extended-hours shading style. Each `SessionHighlight` has a `From`, a `To`, a translucent `Color` (e.g. `"rgba(96,165,250,0.14)"`), and an optional `Label` (+ `LabelColor`) drawn at the top. Bands whose edges are scrolled off-screen clamp to the viewport so the visible part still fills. Clear by passing `[]`. (For a user-drawn version, the **Time Range** drawing tool below draws the same band by clicking two times.)
+
+```csharp
+await _chart.SetSessionHighlightsAsync(_candles, "sessions",
+[
+    new SessionHighlight(premarketOpen, regularOpen, "rgba(96,165,250,0.14)", "Premarket"),
+]);
+await _chart.SetSessionHighlightsAsync(_candles, "sessions", []); // clear
+```
+
 ```csharp
 await _chart.SetIconMarkersPrimitiveAsync(_candles, "icons",
 [
@@ -73,7 +83,7 @@ await _chart.SetIconMarkersPrimitiveAsync(_candles, "icons", []);
 
 ## Drawing tools
 
-Interactive and data-driven drawing tools (trend lines, Fibonacci, Gann, channels, pitchforks, shapes, annotations, and more - **67 tools**), from the [`lightweight-charts-drawing`](https://github.com/deepentropy/lightweight-charts-drawing) library vendored into the RCL under `src/drawing/` and wired to the chart. Works in **both** modes:
+Interactive and data-driven drawing tools (trend lines, Fibonacci, Gann, channels, pitchforks, shapes, annotations, and more - **68 tools** (including a full-height Time Range session band)), from the [`lightweight-charts-drawing`](https://github.com/deepentropy/lightweight-charts-drawing) library vendored into the RCL under `src/drawing/` and wired to the chart. Works in **both** modes:
 
 - **User-drawn** - enable drawing, pick a tool, then click the chart to place anchors (with a rubber-band preview); select and drag a drawing's anchors to edit it.
 - **Data-driven** - create/update/remove drawings from C# with typed records; they render and are then editable by the user.
@@ -84,7 +94,7 @@ Enable and drive it from the component:
 // Enable interactive drawing on a series (the anchor for coordinates)
 await _chart.EnableDrawingAsync(_candles);
 
-// Pick a tool (all 67 tools are DrawingTool enum members); click the chart to place it
+// Pick a tool (all 68 tools are DrawingTool enum members); click the chart to place it
 await _chart.SetActiveToolAsync(DrawingTool.TrendLine);
 await _chart.ClearActiveToolAsync();          // back to cursor/select
 

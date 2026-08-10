@@ -10535,6 +10535,109 @@ const _Rectangle = class _Rectangle extends Drawing {
 __publicField(_Rectangle, "REQUIRED_ANCHORS", 2);
 __publicField(_Rectangle, "HIT_THRESHOLD", 5);
 let Rectangle = _Rectangle;
+class TimeRangePaneView {
+  constructor(drawing) {
+    __publicField(this, "_renderer");
+    this._renderer = new TimeRangePaneRenderer(drawing);
+  }
+  // Behind the series data — this is a background band.
+  zOrder() {
+    return "bottom";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+class TimeRangePaneRenderer {
+  constructor(drawing) {
+    __publicField(this, "_drawing");
+    this._drawing = drawing;
+  }
+  draw(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      this.drawImpl(scope);
+    });
+  }
+  drawImpl(scope) {
+    if (!this._drawing.options.visible || !this._drawing.isValid()) return;
+    const viewport = this._drawing.getViewport();
+    if (!viewport) return;
+    const range = this._drawing.getXRange(viewport);
+    if (!range) return;
+    const { context: ctx, horizontalPixelRatio: hr2, bitmapSize } = scope;
+    const style = this._drawing.style;
+    const height = bitmapSize.height;
+    const x1 = range.x1 * hr2;
+    const bandWidth = (range.x2 - range.x1) * hr2;
+    ctx.fillStyle = style.fillColor || style.lineColor + "22";
+    ctx.fillRect(x1, 0, bandWidth, height);
+    ctx.strokeStyle = style.lineColor;
+    ctx.lineWidth = Math.max(1, style.lineWidth * hr2);
+    ctx.beginPath();
+    ctx.moveTo(x1, 0);
+    ctx.lineTo(x1, height);
+    ctx.moveTo(x1 + bandWidth, 0);
+    ctx.lineTo(x1 + bandWidth, height);
+    ctx.stroke();
+    const state = this._drawing.state;
+    if (state === "selected" || state === "editing") {
+      const controlPoints = this._drawing.getControlPoints(viewport);
+      drawControlPoints(ctx, controlPoints, null, hr2);
+    }
+  }
+}
+const _TimeRange = class _TimeRange extends Drawing {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "type", "time-range");
+  }
+  isValid() {
+    return this._anchors.length >= _TimeRange.REQUIRED_ANCHORS;
+  }
+  paneViews() {
+    return [new TimeRangePaneView(this)];
+  }
+  // Clamped pixel x-range of the band, or null when off-screen / zero-width.
+  // Clamps to the viewport so a band with an edge scrolled off still fills the
+  // visible portion.
+  getXRange(viewport) {
+    if (!this.isValid()) return null;
+    const t1 = Math.min(this._anchors[0].time, this._anchors[1].time);
+    const t2 = Math.max(this._anchors[0].time, this._anchors[1].time);
+    const width = viewport.width;
+    const visible = this._chart ? this._chart.timeScale().getVisibleRange() : null;
+    let x1 = viewport.timeScale.timeToCoordinate(t1);
+    let x2 = viewport.timeScale.timeToCoordinate(t2);
+    if (x1 === null) {
+      if (!visible) return null;
+      x1 = t1 >= visible.to ? width : 0;
+    }
+    if (x2 === null) {
+      if (!visible) return null;
+      x2 = t2 <= visible.from ? 0 : width;
+    }
+    const a2 = Math.min(x1, x2);
+    const b2 = Math.max(x1, x2);
+    if (b2 - a2 < 0.5) return null;
+    return { x1: a2, x2: b2 };
+  }
+  testHit(point, viewport) {
+    const range = this.getXRange(viewport);
+    if (!range) return false;
+    return point.x >= range.x1 && point.x <= range.x2;
+  }
+  computeGeometry(_viewport) {
+    return [];
+  }
+  clone(newId) {
+    return new _TimeRange(newId, [...this._anchors], { ...this._style }, { ...this._options });
+  }
+  static create(id, start, end, style, options) {
+    return new _TimeRange(id, [start, end], style, options);
+  }
+};
+__publicField(_TimeRange, "REQUIRED_ANCHORS", 2);
+let TimeRange = _TimeRange;
 class CirclePaneView {
   constructor(drawing) {
     __publicField(this, "_renderer");
@@ -20969,6 +21072,13 @@ const TOOL_DEFINITIONS = [
     factory: (id, anchors, style, options) => new Rectangle(id, anchors, style, options)
   },
   {
+    type: "time-range",
+    name: "Time Range",
+    category: "shape",
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new TimeRange(id, anchors, style, options)
+  },
+  {
     type: "circle",
     name: "Circle",
     category: "shape",
@@ -21712,6 +21822,119 @@ function removeDrawing(guid, id) {
   nudge(state);
 }
 _onDispose(disableDrawing);
+const sessions = /* @__PURE__ */ new Map();
+function xRange(ts2, vr2, width, from, to) {
+  const t1 = Math.min(from, to);
+  const t2 = Math.max(from, to);
+  let x1 = ts2.timeToCoordinate(t1);
+  let x2 = ts2.timeToCoordinate(t2);
+  if (x1 === null) {
+    if (!vr2) return null;
+    x1 = t1 >= vr2.to ? width : 0;
+  }
+  if (x2 === null) {
+    if (!vr2) return null;
+    x2 = t2 <= vr2.from ? 0 : width;
+  }
+  const a2 = Math.min(x1, x2);
+  const b2 = Math.max(x1, x2);
+  if (b2 - a2 < 0.5) return null;
+  return { x1: a2, x2: b2 };
+}
+class SessionHighlightPaneView {
+  constructor() {
+    __publicField(this, "_chart");
+    __publicField(this, "_spans", []);
+  }
+  update(state) {
+    this._chart = state.chart;
+    this._spans = state.spans || [];
+  }
+  renderer() {
+    const chart = this._chart;
+    const spans = this._spans;
+    return {
+      draw(target) {
+        target.useBitmapCoordinateSpace((scope) => {
+          const ctx = scope.context;
+          const hr2 = scope.horizontalPixelRatio;
+          const vr2 = scope.verticalPixelRatio;
+          const height = scope.bitmapSize.height;
+          const ts2 = chart.timeScale();
+          const width = ts2.width();
+          const visible = ts2.getVisibleRange();
+          for (const s of spans) {
+            const x2 = xRange(ts2, visible, width, s.from, s.to);
+            if (!x2) continue;
+            ctx.fillStyle = s.color || "rgba(41, 98, 255, 0.12)";
+            ctx.fillRect(x2.x1 * hr2, 0, (x2.x2 - x2.x1) * hr2, height);
+            if (s.label) {
+              ctx.fillStyle = s.labelColor || "#9aa0aa";
+              ctx.font = `${Math.round(11 * vr2)}px sans-serif`;
+              ctx.textBaseline = "top";
+              ctx.textAlign = "left";
+              ctx.fillText(s.label, x2.x1 * hr2 + 4 * hr2, 4 * vr2);
+            }
+          }
+        });
+      }
+    };
+  }
+  zOrder() {
+    return "bottom";
+  }
+}
+class SessionHighlightPrimitive {
+  constructor(initial) {
+    __publicField(this, "_state");
+    __publicField(this, "_view");
+    this._state = initial;
+    this._view = new SessionHighlightPaneView();
+    this._view.update(initial);
+  }
+  attached(param) {
+    this._state.series = param.series;
+    this._state.chart = param.chart;
+    this._view.update(this._state);
+  }
+  detached() {
+  }
+  setData(spans) {
+    this._state.spans = spans || [];
+    this._view.update(this._state);
+    if (this._state.chart && typeof this._state.chart.applyOptions === "function") {
+      this._state.chart.applyOptions({});
+    }
+  }
+  updateAllViews() {
+    this._view.update(this._state);
+  }
+  paneViews() {
+    return [this._view];
+  }
+}
+function setSessionHighlights(guid, anchorSeriesId, key, spans) {
+  const handle = _getChartHandle(guid);
+  const anchor = _getSeries(guid, anchorSeriesId);
+  if (!handle || !anchor) return;
+  const mapKey = `${guid}|${key}`;
+  const entry = sessions.get(mapKey);
+  if (entry) {
+    entry.primitive.setData(spans);
+    return;
+  }
+  const state = { series: anchor, chart: handle.api, spans: spans || [] };
+  const primitive = new SessionHighlightPrimitive(state);
+  anchor.attachPrimitive(primitive);
+  sessions.set(mapKey, { primitive, anchorSeriesId });
+  handle.api.applyOptions({});
+}
+function disposeSessions(guid) {
+  for (const key of [...sessions.keys()]) {
+    if (key.startsWith(`${guid}|`)) sessions.delete(key);
+  }
+}
+_onDispose(disposeSessions);
 export {
   _getChartHandle,
   _getSeries,
@@ -21745,6 +21968,7 @@ export {
   setLineOverBarPrimitive,
   setMarkers,
   setSeriesData,
+  setSessionHighlights,
   setVisibleLogicalRange,
   setVisibleRange,
   subscribe,

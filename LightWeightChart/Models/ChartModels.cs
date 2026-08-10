@@ -70,6 +70,16 @@ public record IconMarker(
     string Variant = IconVariants.Solid,
     string? Text = null);
 
+// A full-height background band across a time range (TradingView premarket /
+// session shading style), rendered behind the candles. Color should be a
+// translucent CSS color (e.g. "rgba(96,165,250,0.12)").
+public record SessionHighlight(
+    DateTimeOffset From,
+    DateTimeOffset To,
+    string Color,
+    string? Label = null,
+    string? LabelColor = null);
+
 public record PriceLineOptions(
     double Price,
     string? Color = null,
