@@ -3,6 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { LongPosition } from './long-position';
 import { drawLine, drawControlPoints, formatPrice } from '../../rendering/canvas-utils';
+import { positionBoxWidth } from './position-box-width';
 
 export class LongPositionPaneView implements IPrimitivePaneView {
   private _renderer: LongPositionPaneRenderer;
@@ -51,7 +52,7 @@ class LongPositionPaneRenderer implements IPrimitivePaneRenderer {
 
     const options = this._drawing.positionOptions;
     const info = this._drawing.getPositionInfo();
-    const width = 200;
+    const width = positionBoxWidth(entry.x, stopLoss.x, takeProfit.x);
 
     // Draw risk zone (entry to stop loss) - Red
     ctx.fillStyle = 'rgba(239, 83, 80, 0.3)';

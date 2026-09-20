@@ -4,6 +4,7 @@ import { Drawing } from '../../core/drawing';
 import type { Anchor, Point, Viewport, DrawingStyle, DrawingOptions, IDrawing } from '../../core/types';
 import type { Geometry, RectangleGeometry } from '../../core/geometry';
 import { ShortPositionPaneView } from './short-position-pane-view';
+import { positionBoxWidth } from './position-box-width';
 
 /**
  * ShortPosition options
@@ -129,7 +130,7 @@ export class ShortPosition extends Drawing {
     if (!p1 || !p2 || !p3) return [];
 
     const geometries: Geometry[] = [];
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
 
     // Risk zone (entry to stop loss)
     const riskTop = Math.min(p1.y, p2.y);
@@ -163,7 +164,7 @@ export class ShortPosition extends Drawing {
 
     if (!p1 || !p2 || !p3) return false;
 
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
     const left = p1.x;
     const right = p1.x + width;
     const top = Math.min(p2.y, p3.y);

@@ -15390,6 +15390,12 @@ const _GannSquare = class _GannSquare extends Drawing {
 __publicField(_GannSquare, "REQUIRED_ANCHORS", 2);
 __publicField(_GannSquare, "HIT_THRESHOLD", 5);
 let GannSquare = _GannSquare;
+const DEFAULT_POSITION_BOX_WIDTH = 200;
+const MIN_SPAN = 4;
+function positionBoxWidth(entryX, stopX, targetX) {
+  const span = Math.max(stopX, targetX) - entryX;
+  return span >= MIN_SPAN ? span : DEFAULT_POSITION_BOX_WIDTH;
+}
 class LongPositionPaneView {
   constructor(drawing) {
     __publicField(this, "_renderer");
@@ -15426,7 +15432,7 @@ class LongPositionPaneRenderer {
     if (!entry || !stopLoss || !takeProfit) return;
     const options = this._drawing.positionOptions;
     const info = this._drawing.getPositionInfo();
-    const width = 200;
+    const width = positionBoxWidth(entry.x, stopLoss.x, takeProfit.x);
     ctx.fillStyle = "rgba(239, 83, 80, 0.3)";
     const riskTop = Math.min(entry.y, stopLoss.y);
     const riskHeight = Math.abs(stopLoss.y - entry.y);
@@ -15568,7 +15574,7 @@ const _LongPosition = class _LongPosition extends Drawing {
     const p3 = this.anchorToPixel(this._anchors[2], viewport);
     if (!p1 || !p2 || !p3) return [];
     const geometries = [];
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
     const riskTop = Math.min(p1.y, p2.y);
     const riskHeight = Math.abs(p2.y - p1.y);
     geometries.push({
@@ -15593,7 +15599,7 @@ const _LongPosition = class _LongPosition extends Drawing {
     const p2 = this.anchorToPixel(this._anchors[1], viewport);
     const p3 = this.anchorToPixel(this._anchors[2], viewport);
     if (!p1 || !p2 || !p3) return false;
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
     const left = p1.x;
     const right = p1.x + width;
     const top = Math.min(p2.y, p3.y);
@@ -15651,7 +15657,7 @@ class ShortPositionPaneRenderer {
     if (!entry || !stopLoss || !takeProfit) return;
     const options = this._drawing.positionOptions;
     const info = this._drawing.getPositionInfo();
-    const width = 200;
+    const width = positionBoxWidth(entry.x, stopLoss.x, takeProfit.x);
     ctx.fillStyle = "rgba(239, 83, 80, 0.3)";
     const riskTop = Math.min(entry.y, stopLoss.y);
     const riskHeight = Math.abs(stopLoss.y - entry.y);
@@ -15793,7 +15799,7 @@ const _ShortPosition = class _ShortPosition extends Drawing {
     const p3 = this.anchorToPixel(this._anchors[2], viewport);
     if (!p1 || !p2 || !p3) return [];
     const geometries = [];
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
     const riskTop = Math.min(p1.y, p2.y);
     const riskHeight = Math.abs(p2.y - p1.y);
     geometries.push({
@@ -15818,7 +15824,7 @@ const _ShortPosition = class _ShortPosition extends Drawing {
     const p2 = this.anchorToPixel(this._anchors[1], viewport);
     const p3 = this.anchorToPixel(this._anchors[2], viewport);
     if (!p1 || !p2 || !p3) return false;
-    const width = 200;
+    const width = positionBoxWidth(p1.x, p2.x, p3.x);
     const left = p1.x;
     const right = p1.x + width;
     const top = Math.min(p2.y, p3.y);
